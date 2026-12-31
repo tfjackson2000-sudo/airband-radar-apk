@@ -7,12 +7,14 @@ import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.media.AudioAttributes;
 import android.media.AudioManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.speech.tts.TextToSpeech;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowManager;
@@ -59,6 +61,10 @@ public class MainActivity extends Activity {
     private final ExecutorService executor = Executors.newCachedThreadPool();
     private volatile String activeUrl = "";
     private volatile String activeMode = "LOCAL";
+    private TextToSpeech tts = null;
+    private volatile boolean ttsReady = false;
+    private String lastSpokenText = "";
+    private long lastSpokenMs = 0L;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -109,7 +115,74 @@ public class MainActivity extends Activity {
 
         setContentView(root);
         applyImmersiveMode();
+        initTTS();
         connectSmart();
+    }
+
+    private synchronized void initTTS() {
+        try {
+            if (tts != null) {
+                try { tts.stop(); tts.shutdown(); } catch (Exception ignored) {}
+                tts = null;
+            }
+            ttsReady = false;
+            tts = new TextToSpeech(getApplicationContext(), status -> {
+                if (status == TextToSpeech.SUCCESS && tts != null) {
+                    try { tts.setLanguage(Locale.UK); } catch (Exception ignored) {}
+                    try { tts.setSpeechRate(1.05f); } catch (Exception ignored) {}
+                    if (Build.VERSION.SDK_INT >= 21) {
+                        try {
+                            tts.setAudioAttributes(new AudioAttributes.Builder()
+                                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                    .build());
+                        } catch (Exception ignored) {}
+                    }
+                    ttsReady = true;
+                }
+            });
+        } catch (Exception ignored) {}
+    }
+
+    private void speakNativeTts(final String rawText, final boolean force) {
+        if (rawText == null) return;
+        final String clean = rawText.trim();
+        if (clean.isEmpty()) return;
+        long now = System.currentTimeMillis();
+        if (!force && clean.equalsIgnoreCase(lastSpokenText) && (now - lastSpokenMs) < 1500L) {
+            return;
+        }
+        lastSpokenText = clean;
+        lastSpokenMs = now;
+        if (tts == null || !ttsReady) {
+            initTTS();
+            mainHandler.postDelayed(() -> speakDirect(clean), 800L);
+            return;
+        }
+        speakDirect(clean);
+    }
+
+    private void speakDirect(final String clean) {
+        if (tts == null || !ttsReady) return;
+        try {
+            int res;
+            if (Build.VERSION.SDK_INT >= 21) {
+                Bundle params = new Bundle();
+                params.putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 0.85f);
+                res = tts.speak(clean, TextToSpeech.QUEUE_FLUSH, params, "airband_tts_" + System.currentTimeMillis());
+            } else {
+                res = tts.speak(clean, TextToSpeech.QUEUE_FLUSH, null);
+            }
+            if (res != TextToSpeech.SUCCESS) {
+                initTTS();
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void stopNativeTts() {
+        try {
+            if (tts != null) tts.stop();
+        } catch (Exception ignored) {}
     }
 
     private LinearLayout buildSplashOverlay() {
@@ -266,6 +339,17 @@ public class MainActivity extends Activity {
                 + "    pills.appendChild(nb);"
                 + "  }"
                 + "  nb.textContent=" + JSONObject.quote(activeMode) + ";"
+                + "  if(!document.getElementById('btn-apk-min')){"
+                + "    var mb=document.createElement('button');"
+                + "    mb.id='btn-apk-min';mb.type='button';mb.className='pill btn min-btn';"
+                + "    mb.textContent='MIN';mb.title='Minimise App';"
+                + "    mb.style.cssText='background:linear-gradient(180deg,#f59e0b 0%,#b45309 100%);border-color:#fcd34d;color:#fff;box-shadow:0 0 8px rgba(245,158,11,0.45);';"
+                + "    mb.onclick=function(){"
+                + "      if(navigator.vibrate)try{navigator.vibrate(20);}catch(e){}"
+                + "      if(window.AirbandApp&&window.AirbandApp.minimizeApp)window.AirbandApp.minimizeApp();"
+                + "    };"
+                + "    pills.appendChild(mb);"
+                + "  }"
                 + "  if(!document.getElementById('btn-apk-exit')){"
                 + "    var eb=document.createElement('button');"
                 + "    eb.id='btn-apk-exit';eb.type='button';eb.className='pill btn exit-btn';"
@@ -294,6 +378,7 @@ public class MainActivity extends Activity {
                 + "      +'<button class=\"cfg-chip\" id=\"cfg-server-urls\" type=\"button\">SERVER URLS</button>'"
                 + "      +'</div>'"
                 + "      +'<div class=\"cfg-row\" style=\"margin-top:6px\">'"
+                + "      +'<button class=\"cfg-chip\" id=\"cfg-min-app\" type=\"button\" style=\"border-color:#fcd34d;background:rgba(180,83,9,0.65);color:#fff\">MINIMISE</button>'"
                 + "      +'<button class=\"cfg-chip\" id=\"cfg-exit-app\" type=\"button\" style=\"border-color:#fca5a5;background:rgba(185,28,28,0.55);color:#fff\">EXIT APP</button>'"
                 + "      +'</div>';"
                 + "    card.appendChild(sec);"
@@ -301,6 +386,8 @@ public class MainActivity extends Activity {
                 + "    if(ub)ub.onclick=function(){var m=document.getElementById('cfg-modal');if(m)m.classList.remove('open');if(window.AirbandApp&&window.AirbandApp.checkAppUpdate)window.AirbandApp.checkAppUpdate();};"
                 + "    var sb=document.getElementById('cfg-server-urls');"
                 + "    if(sb)sb.onclick=function(){var m=document.getElementById('cfg-modal');if(m)m.classList.remove('open');if(window.AirbandApp)window.AirbandApp.openServerDialog();};"
+                + "    var mib=document.getElementById('cfg-min-app');"
+                + "    if(mib)mib.onclick=function(){var m=document.getElementById('cfg-modal');if(m)m.classList.remove('open');if(window.AirbandApp&&window.AirbandApp.minimizeApp)window.AirbandApp.minimizeApp();};"
                 + "    var xb=document.getElementById('cfg-exit-app');"
                 + "    if(xb)xb.onclick=function(){if(window.AirbandApp&&window.AirbandApp.exitApp)window.AirbandApp.exitApp();};"
                 + "  }"
@@ -443,6 +530,7 @@ public class MainActivity extends Activity {
 
     private void closeAndExitApp() {
         try { executor.shutdownNow(); } catch (Exception ignored) {}
+        try { if (tts != null) { tts.stop(); tts.shutdown(); tts = null; } } catch (Exception ignored) {}
         if (webView != null) {
             try {
                 webView.loadUrl("about:blank");
@@ -488,6 +576,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         try { executor.shutdownNow(); } catch (Exception ignored) {}
+        try { if (tts != null) { tts.stop(); tts.shutdown(); tts = null; } } catch (Exception ignored) {}
         if (webView != null) {
             try { webView.destroy(); } catch (Exception ignored) {}
         }
@@ -506,8 +595,38 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public void minimizeApp() {
+            mainHandler.post(() -> moveTaskToBack(true));
+        }
+
+        @JavascriptInterface
         public void exitApp() {
             mainHandler.post(MainActivity.this::closeAndExitApp);
+        }
+
+        @JavascriptInterface
+        public void speakText(final String text) {
+            mainHandler.post(() -> speakNativeTts(text, false));
+        }
+
+        @JavascriptInterface
+        public void speakConfirm(final String text) {
+            mainHandler.post(() -> speakNativeTts(text, true));
+        }
+
+        @JavascriptInterface
+        public void stopSpeaking() {
+            mainHandler.post(MainActivity.this::stopNativeTts);
+        }
+
+        @JavascriptInterface
+        public boolean isTtsEnabled() {
+            return prefs.getBoolean("tts_enabled", false);
+        }
+
+        @JavascriptInterface
+        public void setTtsEnabled(final boolean enabled) {
+            prefs.edit().putBoolean("tts_enabled", enabled).apply();
         }
 
         @JavascriptInterface
