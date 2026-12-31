@@ -75,6 +75,7 @@ public class MainActivity extends Activity {
     private final ExecutorService executor = Executors.newCachedThreadPool();
     private volatile String activeUrl = "";
     private volatile String activeMode = "LOCAL";
+    private volatile boolean bgAudioActive = false;
     private TextToSpeech tts = null;
     private volatile boolean ttsReady = false;
     private String lastSpokenText = "";
@@ -94,11 +95,29 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) {}
         setVolumeControlStream(AudioManager.STREAM_MUSIC);
         prefs = getSharedPreferences("airband_radar_prefs", MODE_PRIVATE);
+        if (Build.VERSION.SDK_INT >= 33) {
+            try {
+                requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 102);
+            } catch (Exception ignored) {}
+        }
+        AudioKeepAliveService.setStopAudioCallback(() -> mainHandler.post(() -> {
+            bgAudioActive = false;
+            if (webView != null) {
+                try {
+                    webView.evaluateJavascript("try{if(window.__stopAirbandAudioFromNotif)window.__stopAirbandAudioFromNotif();}catch(e){}", null);
+                } catch (Exception ignored) {}
+            }
+        }));
 
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.parseColor("#050A12"));
 
-        webView = new WebView(this);
+        webView = new WebView(this) {
+            @Override
+            protected void onWindowVisibilityChanged(int visibility) {
+                super.onWindowVisibilityChanged(bgAudioActive ? View.VISIBLE : visibility);
+            }
+        };
         webView.setBackgroundColor(Color.parseColor("#050A12"));
         WebSettings ws = webView.getSettings();
         ws.setJavaScriptEnabled(true);
@@ -759,7 +778,22 @@ public class MainActivity extends Activity {
         });
     }
 
+    private void setBgServiceRunning(final boolean enable) {
+        bgAudioActive = enable;
+        try {
+            Intent svc = new Intent(this, AudioKeepAliveService.class);
+            if (enable) {
+                if (Build.VERSION.SDK_INT >= 26) startForegroundService(svc);
+                else startService(svc);
+            } else {
+                stopService(svc);
+            }
+        } catch (Exception ignored) {}
+    }
+
     private void closeAndExitApp() {
+        setBgServiceRunning(false);
+        AudioKeepAliveService.setStopAudioCallback(null);
         try { executor.shutdownNow(); } catch (Exception ignored) {}
         try { if (tts != null) { tts.stop(); tts.shutdown(); tts = null; } } catch (Exception ignored) {}
         if (webView != null) {
@@ -814,6 +848,8 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        setBgServiceRunning(false);
+        AudioKeepAliveService.setStopAudioCallback(null);
         try { executor.shutdownNow(); } catch (Exception ignored) {}
         try { if (tts != null) { tts.stop(); tts.shutdown(); tts = null; } } catch (Exception ignored) {}
         if (webView != null) {
@@ -877,6 +913,11 @@ public class MainActivity extends Activity {
         public void setTtsVolumePct(final int pct) {
             int clamped = Math.max(10, Math.min(100, pct));
             prefs.edit().putInt("tts_volume_pct", clamped).apply();
+        }
+
+        @JavascriptInterface
+        public void setBackgroundAudioMode(final boolean enable) {
+            mainHandler.post(() -> setBgServiceRunning(enable));
         }
 
         @JavascriptInterface
