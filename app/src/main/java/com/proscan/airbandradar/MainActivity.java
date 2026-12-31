@@ -21,6 +21,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.provider.MediaStore;
 import android.speech.tts.TextToSpeech;
+import android.speech.tts.UtteranceProgressListener;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowManager;
@@ -138,6 +139,22 @@ public class MainActivity extends Activity {
         connectSmart();
     }
 
+    private float getSavedTtsVolume() {
+        int pct = (prefs != null) ? prefs.getInt("tts_volume_pct", 55) : 55;
+        pct = Math.max(10, Math.min(100, pct));
+        return pct / 100.0f;
+    }
+
+    private void ensureWebViewAudioAlive() {
+        mainHandler.post(() -> {
+            if (webView != null) {
+                try {
+                    webView.evaluateJavascript("try{if(window.__ensureLiveAudioAlive)window.__ensureLiveAudioAlive();}catch(e){}", null);
+                } catch (Exception ignored) {}
+            }
+        });
+    }
+
     private synchronized void initTTS() {
         try {
             if (tts != null) {
@@ -157,6 +174,29 @@ public class MainActivity extends Activity {
                                     .build());
                         } catch (Exception ignored) {}
                     }
+                    try {
+                        tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                            @Override
+                            public void onStart(String utteranceId) {
+                                ensureWebViewAudioAlive();
+                            }
+
+                            @Override
+                            public void onDone(String utteranceId) {
+                                ensureWebViewAudioAlive();
+                            }
+
+                            @Override
+                            public void onError(String utteranceId) {
+                                ensureWebViewAudioAlive();
+                            }
+
+                            @Override
+                            public void onStop(String utteranceId, boolean interrupted) {
+                                ensureWebViewAudioAlive();
+                            }
+                        });
+                    } catch (Exception ignored) {}
                     ttsReady = true;
                 }
             });
@@ -187,11 +227,12 @@ public class MainActivity extends Activity {
             int res;
             if (Build.VERSION.SDK_INT >= 21) {
                 Bundle params = new Bundle();
-                params.putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 0.85f);
+                params.putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, getSavedTtsVolume());
                 res = tts.speak(clean, TextToSpeech.QUEUE_FLUSH, params, "airband_tts_" + System.currentTimeMillis());
             } else {
                 res = tts.speak(clean, TextToSpeech.QUEUE_FLUSH, null);
             }
+            mainHandler.postDelayed(this::ensureWebViewAudioAlive, 120L);
             if (res != TextToSpeech.SUCCESS) {
                 initTTS();
             }
@@ -202,6 +243,7 @@ public class MainActivity extends Activity {
         try {
             if (tts != null) tts.stop();
         } catch (Exception ignored) {}
+        ensureWebViewAudioAlive();
     }
 
     private LinearLayout buildSplashOverlay() {
@@ -439,6 +481,7 @@ public class MainActivity extends Activity {
             root.put("local_url", prefs.getString("local_url", DEFAULT_LOCAL_URL));
             root.put("tailscale_url", prefs.getString("tailscale_url", DEFAULT_TAILSCALE_URL));
             root.put("tts_enabled", prefs.getBoolean("tts_enabled", cfgObj.optBoolean("ttsOn", false)));
+            root.put("tts_volume_pct", Math.max(10, Math.min(100, prefs.getInt("tts_volume_pct", cfgObj.optInt("ttsVolPct", 55)))));
             root.put("radar_settings", cfgObj);
 
             prefs.edit()
@@ -546,6 +589,11 @@ public class MainActivity extends Activity {
                 ed.putBoolean("tts_enabled", root.optBoolean("tts_enabled", false));
             } else if (radarCfg != null && radarCfg.has("ttsOn")) {
                 ed.putBoolean("tts_enabled", radarCfg.optBoolean("ttsOn", false));
+            }
+            if (root.has("tts_volume_pct")) {
+                ed.putInt("tts_volume_pct", Math.max(10, Math.min(100, root.optInt("tts_volume_pct", 55))));
+            } else if (radarCfg != null && radarCfg.has("ttsVolPct")) {
+                ed.putInt("tts_volume_pct", Math.max(10, Math.min(100, radarCfg.optInt("ttsVolPct", 55))));
             }
             String cfgStr = "";
             if (radarCfg != null) {
@@ -820,6 +868,17 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public int getTtsVolumePct() {
+            return Math.max(10, Math.min(100, prefs.getInt("tts_volume_pct", 55)));
+        }
+
+        @JavascriptInterface
+        public void setTtsVolumePct(final int pct) {
+            int clamped = Math.max(10, Math.min(100, pct));
+            prefs.edit().putInt("tts_volume_pct", clamped).apply();
+        }
+
+        @JavascriptInterface
         public String getSavedSettingsJson() {
             return prefs.getString("saved_radar_cfg_json", "");
         }
@@ -831,6 +890,7 @@ public class MainActivity extends Activity {
             try {
                 JSONObject jo = new JSONObject(cfgJson);
                 if (jo.has("ttsOn")) ed.putBoolean("tts_enabled", jo.optBoolean("ttsOn", false));
+                if (jo.has("ttsVolPct")) ed.putInt("tts_volume_pct", Math.max(10, Math.min(100, jo.optInt("ttsVolPct", 55))));
             } catch (Exception ignored) {}
             ed.apply();
         }
