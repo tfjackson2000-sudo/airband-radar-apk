@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.media.AudioManager;
@@ -37,14 +38,18 @@ import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public class MainActivity extends Activity {
 
     private static final String DEFAULT_LOCAL_URL = "http://192.168.1.31:5080";
     private static final String DEFAULT_TAILSCALE_URL = "http://100.85.223.120:5080";
-    private static final String GITHUB_RELEASES_API = "https://api.github.com/repos/tfjackson2000-sudo/airband-radar-apk/releases/latest";
+    private static final String GITHUB_RELEASES_API = "https://api.github.com/repos/tfjackson2000-sudo/airband-radar-apk/releases/tags/latest-apk";
+    private static final String FALLBACK_APK_URL = "https://github.com/tfjackson2000-sudo/airband-radar-apk/releases/download/latest-apk/Airband-Radar.apk";
 
     private WebView webView;
     private LinearLayout splashOverlay;
@@ -151,6 +156,16 @@ public class MainActivity extends Activity {
         clp.leftMargin = (int) (10 * d);
         row.addView(cfgBtn, clp);
 
+        Button exitBtn = new Button(this);
+        exitBtn.setText("EXIT");
+        exitBtn.setTextColor(Color.WHITE);
+        exitBtn.setBackgroundColor(Color.parseColor("#B91C1C"));
+        exitBtn.setOnClickListener(v -> closeAndExitApp());
+        LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        elp.leftMargin = (int) (10 * d);
+        row.addView(exitBtn, elp);
+
         box.addView(row);
         return box;
     }
@@ -226,18 +241,69 @@ public class MainActivity extends Activity {
         });
     }
 
+    private String getInstalledVersionName() {
+        try {
+            PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+            if (pi != null && pi.versionName != null && !pi.versionName.trim().isEmpty()) {
+                return pi.versionName.trim();
+            }
+        } catch (Exception ignored) {}
+        return "1.0.0";
+    }
+
     private void injectAppControls(WebView wv) {
         String js = "(function(){"
                 + "try{"
                 + "var wb=document.getElementById('btn-wake');"
                 + "if(wb){wb.textContent='AWAKE';wb.classList.add('on');}"
                 + "var pills=document.querySelector('.pills');"
-                + "if(pills&&!document.getElementById('btn-apk-net')){"
-                + "  var nb=document.createElement('button');"
-                + "  nb.id='btn-apk-net';nb.type='button';nb.className='pill btn';"
+                + "if(pills){"
+                + "  var nb=document.getElementById('btn-apk-net');"
+                + "  if(!nb){"
+                + "    nb=document.createElement('button');"
+                + "    nb.id='btn-apk-net';nb.type='button';nb.className='pill btn';"
+                + "    nb.onclick=function(){if(window.AirbandApp)window.AirbandApp.openServerDialog();};"
+                + "    pills.appendChild(nb);"
+                + "  }"
                 + "  nb.textContent=" + JSONObject.quote(activeMode) + ";"
-                + "  nb.onclick=function(){if(window.AirbandApp)window.AirbandApp.openServerDialog();};"
-                + "  pills.appendChild(nb);"
+                + "  if(!document.getElementById('btn-apk-exit')){"
+                + "    var eb=document.createElement('button');"
+                + "    eb.id='btn-apk-exit';eb.type='button';eb.className='pill btn exit-btn';"
+                + "    eb.textContent='EXIT';eb.title='Clean Exit App';"
+                + "    eb.style.cssText='background:linear-gradient(180deg,#ef4444 0%,#b91c1c 100%);border-color:#fca5a5;color:#fff;box-shadow:0 0 8px rgba(239,68,68,0.55);';"
+                + "    eb.onclick=function(){"
+                + "      if(typeof window.__airbandCleanExit==='function'){window.__airbandCleanExit();return;}"
+                + "      try{var la=document.getElementById('live-audio');if(la){la.pause();la.removeAttribute('src');la.load();}}catch(e){}"
+                + "      try{var ra=document.getElementById('rec-audio');if(ra){ra.pause();ra.removeAttribute('src');}}catch(e){}"
+                + "      if(navigator.vibrate)try{navigator.vibrate(25);}catch(e){}"
+                + "      if(window.AirbandApp&&window.AirbandApp.exitApp)window.AirbandApp.exitApp();"
+                + "    };"
+                + "    pills.appendChild(eb);"
+                + "  }"
+                + "}"
+                + "if(typeof window.__syncAirbandApkUi==='function'){"
+                + "  window.__syncAirbandApkUi();"
+                + "}else{"
+                + "  var card=document.querySelector('#cfg-modal .cfg-card');"
+                + "  if(card&&!document.getElementById('cfg-apk-sec')){"
+                + "    var sec=document.createElement('div');"
+                + "    sec.id='cfg-apk-sec';sec.className='cfg-sec';sec.style.marginTop='11px';sec.style.marginBottom='0';"
+                + "    sec.innerHTML='<div class=\"cfg-lbl\">ANDROID APP (v'+" + JSONObject.quote(getInstalledVersionName()) + "+')</div>'"
+                + "      +'<div class=\"cfg-row\">'"
+                + "      +'<button class=\"cfg-chip on\" id=\"cfg-check-update\" type=\"button\">CHECK FOR UPDATES</button>'"
+                + "      +'<button class=\"cfg-chip\" id=\"cfg-server-urls\" type=\"button\">SERVER URLS</button>'"
+                + "      +'</div>'"
+                + "      +'<div class=\"cfg-row\" style=\"margin-top:6px\">'"
+                + "      +'<button class=\"cfg-chip\" id=\"cfg-exit-app\" type=\"button\" style=\"border-color:#fca5a5;background:rgba(185,28,28,0.55);color:#fff\">EXIT APP</button>'"
+                + "      +'</div>';"
+                + "    card.appendChild(sec);"
+                + "    var ub=document.getElementById('cfg-check-update');"
+                + "    if(ub)ub.onclick=function(){var m=document.getElementById('cfg-modal');if(m)m.classList.remove('open');if(window.AirbandApp&&window.AirbandApp.checkAppUpdate)window.AirbandApp.checkAppUpdate();};"
+                + "    var sb=document.getElementById('cfg-server-urls');"
+                + "    if(sb)sb.onclick=function(){var m=document.getElementById('cfg-modal');if(m)m.classList.remove('open');if(window.AirbandApp)window.AirbandApp.openServerDialog();};"
+                + "    var xb=document.getElementById('cfg-exit-app');"
+                + "    if(xb)xb.onclick=function(){if(window.AirbandApp&&window.AirbandApp.exitApp)window.AirbandApp.exitApp();};"
+                + "  }"
                 + "}"
                 + "}catch(e){}"
                 + "})();";
@@ -287,48 +353,110 @@ public class MainActivity extends Activity {
     private void checkForApkUpdate() {
         Toast.makeText(this, "Checking GitHub Releases...", Toast.LENGTH_SHORT).show();
         executor.execute(() -> {
-            HttpURLConnection c = null;
+            String installedVer = getInstalledVersionName();
+            int installedBuild = 0;
             try {
-                c = (HttpURLConnection) new URL(GITHUB_RELEASES_API).openConnection();
-                c.setRequestProperty("User-Agent", "AirbandRadarAPK");
-                c.setConnectTimeout(5000);
-                c.setReadTimeout(5000);
-                if (c.getResponseCode() == 200) {
-                    StringBuilder sb = new StringBuilder();
-                    try (BufferedReader br = new BufferedReader(new InputStreamReader(c.getInputStream(), StandardCharsets.UTF_8))) {
-                        String line;
-                        while ((line = br.readLine()) != null) sb.append(line);
-                    }
-                    JSONObject jo = new JSONObject(sb.toString());
-                    JSONArray assets = jo.optJSONArray("assets");
-                    String dlUrl = jo.optString("html_url", "");
-                    if (assets != null) {
-                        for (int i = 0; i < assets.length(); i++) {
-                            JSONObject a = assets.optJSONObject(i);
-                            if (a != null && a.optString("name", "").endsWith(".apk")) {
-                                dlUrl = a.optString("browser_download_url", dlUrl);
+                Matcher im = Pattern.compile("(\\d+)\\s*$").matcher(installedVer);
+                if (im.find()) installedBuild = Integer.parseInt(im.group(1));
+            } catch (Exception ignored) {}
+
+            HttpURLConnection conn = null;
+            try {
+                conn = (HttpURLConnection) new URL(GITHUB_RELEASES_API).openConnection();
+                conn.setConnectTimeout(6000);
+                conn.setReadTimeout(7000);
+                conn.setRequestMethod("GET");
+                conn.setRequestProperty("Accept", "application/vnd.github+json");
+                conn.setRequestProperty("User-Agent", "Airband-Radar-APK");
+                int code = conn.getResponseCode();
+                if (code != 200) {
+                    final int fCode = code;
+                    mainHandler.post(() -> Toast.makeText(MainActivity.this, "Update check failed (HTTP " + fCode + ")", Toast.LENGTH_LONG).show());
+                    return;
+                }
+                StringBuilder sb = new StringBuilder();
+                try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = br.readLine()) != null) sb.append(line);
+                }
+                JSONObject rel = new JSONObject(sb.toString());
+                String body = rel.optString("body", "");
+                String remoteVer = "Latest";
+                int remoteBuild = -1;
+                Matcher rm = Pattern.compile("Version\\s+([0-9]+\\.[0-9]+\\.([0-9]+))").matcher(body);
+                if (rm.find()) {
+                    remoteVer = rm.group(1);
+                    remoteBuild = Integer.parseInt(rm.group(2));
+                }
+                String downloadUrl = FALLBACK_APK_URL;
+                JSONArray assets = rel.optJSONArray("assets");
+                if (assets != null) {
+                    for (int i = 0; i < assets.length(); i++) {
+                        JSONObject a = assets.optJSONObject(i);
+                        if (a != null && a.optString("name", "").toLowerCase(Locale.ROOT).endsWith(".apk")) {
+                            String dl = a.optString("browser_download_url", "");
+                            if (!dl.isEmpty()) {
+                                downloadUrl = dl;
                                 break;
                             }
                         }
                     }
-                    final String target = dlUrl;
-                    final String relBody = jo.optString("body", "Latest Airband Radar release");
-                    mainHandler.post(() -> new AlertDialog.Builder(MainActivity.this)
-                            .setTitle("Airband Radar Release")
-                            .setMessage(relBody)
-                            .setPositiveButton("Download APK", (d, w) -> {
-                                try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(target))); } catch (Exception ignored) {}
-                            })
-                            .setNegativeButton("Close", null)
-                            .show());
-                    return;
                 }
-            } catch (Exception ignored) {
+                final String fInstalled = installedVer;
+                final String fRemote = remoteVer;
+                final boolean hasNewer = (remoteBuild > 0 && remoteBuild > installedBuild);
+                final String fUrl = downloadUrl;
+                mainHandler.post(() -> {
+                    AlertDialog.Builder dlg = new AlertDialog.Builder(MainActivity.this);
+                    if (hasNewer) {
+                        dlg.setTitle("Update Available: v" + fRemote)
+                                .setMessage("A newer Airband Radar APK is ready.\n\nInstalled: v" + fInstalled + "\nLatest on GitHub: v" + fRemote + "\n\nTap Download APK to install the update.")
+                                .setPositiveButton("Download APK", (d, w) -> {
+                                    try {
+                                        startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(fUrl)));
+                                    } catch (Exception e) {
+                                        Toast.makeText(MainActivity.this, "Could not open download link", Toast.LENGTH_SHORT).show();
+                                    }
+                                })
+                                .setNegativeButton("Later", null);
+                    } else {
+                        dlg.setTitle("Up to Date (v" + fInstalled + ")")
+                                .setMessage("You already have the latest release.\n\nInstalled: v" + fInstalled + "\nGitHub Release: v" + fRemote)
+                                .setPositiveButton("OK", null)
+                                .setNeutralButton("Re-download APK", (d, w) -> {
+                                    try {
+                                        startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(fUrl)));
+                                    } catch (Exception ignored) {}
+                                });
+                    }
+                    dlg.show();
+                });
+            } catch (Exception e) {
+                mainHandler.post(() -> Toast.makeText(MainActivity.this, "Update check error: " + e.getMessage(), Toast.LENGTH_LONG).show());
             } finally {
-                if (c != null) c.disconnect();
+                if (conn != null) {
+                    try { conn.disconnect(); } catch (Exception ignored) {}
+                }
             }
-            mainHandler.post(() -> Toast.makeText(MainActivity.this, "No release found yet", Toast.LENGTH_SHORT).show());
         });
+    }
+
+    private void closeAndExitApp() {
+        try { executor.shutdownNow(); } catch (Exception ignored) {}
+        if (webView != null) {
+            try {
+                webView.loadUrl("about:blank");
+                webView.stopLoading();
+                webView.destroy();
+                webView = null;
+            } catch (Exception ignored) {}
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            finishAndRemoveTask();
+        } else {
+            finish();
+        }
+        System.exit(0);
     }
 
     private void applyImmersiveMode() {
@@ -370,6 +498,26 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void openServerDialog() {
             mainHandler.post(MainActivity.this::showServerConfigDialog);
+        }
+
+        @JavascriptInterface
+        public void checkAppUpdate() {
+            mainHandler.post(MainActivity.this::checkForApkUpdate);
+        }
+
+        @JavascriptInterface
+        public void exitApp() {
+            mainHandler.post(MainActivity.this::closeAndExitApp);
+        }
+
+        @JavascriptInterface
+        public String getAppVersion() {
+            return getInstalledVersionName();
+        }
+
+        @JavascriptInterface
+        public String getConnectionMode() {
+            return activeMode;
         }
     }
 }
