@@ -2,11 +2,14 @@ package com.proscan.airbandradar;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.UiModeManager;
 import android.content.ContentUris;
 import android.content.ContentValues;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
+import android.content.res.Configuration;
 import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -23,6 +26,7 @@ import android.provider.MediaStore;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
@@ -812,6 +816,97 @@ public class MainActivity extends Activity {
         System.exit(0);
     }
 
+    private boolean isTelevisionDevice() {
+        try {
+            UiModeManager um = (UiModeManager) getSystemService(UI_MODE_SERVICE);
+            if (um != null && um.getCurrentModeType() == Configuration.UI_MODE_TYPE_TELEVISION) {
+                return true;
+            }
+        } catch (Exception ignored) {}
+        try {
+            PackageManager pm = getPackageManager();
+            if (pm != null && (pm.hasSystemFeature(PackageManager.FEATURE_TELEVISION)
+                    || pm.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+                    || pm.hasSystemFeature("amazon.hardware.fire_tv"))) {
+                return true;
+            }
+        } catch (Exception ignored) {}
+        return false;
+    }
+
+    private void dispatchJsRemoteKey(final String action) {
+        if (webView == null) return;
+        final String js = "try{if(typeof window.__onTvRemoteKey==='function')window.__onTvRemoteKey("
+                + JSONObject.quote(action) + ");}catch(e){}";
+        webView.evaluateJavascript(js, null);
+    }
+
+    private void showExitConfirmDialog() {
+        new AlertDialog.Builder(this)
+                .setTitle("Exit Airband Radar?")
+                .setMessage("Close Airband Radar and stop audio?")
+                .setPositiveButton("Exit", (d, w) -> closeAndExitApp())
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event != null && event.getAction() == KeyEvent.ACTION_DOWN) {
+            int code = event.getKeyCode();
+            boolean splashUp = (splashOverlay != null && splashOverlay.getVisibility() == View.VISIBLE);
+            if (!splashUp) {
+                if (code == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+                        || code == KeyEvent.KEYCODE_MEDIA_PLAY
+                        || code == KeyEvent.KEYCODE_MEDIA_PAUSE) {
+                    dispatchJsRemoteKey("audio");
+                    return true;
+                }
+                if (code == KeyEvent.KEYCODE_MENU) {
+                    dispatchJsRemoteKey("settings");
+                    return true;
+                }
+                if (code == KeyEvent.KEYCODE_MEDIA_FAST_FORWARD) {
+                    dispatchJsRemoteKey("tts");
+                    return true;
+                }
+                if (code == KeyEvent.KEYCODE_MEDIA_REWIND) {
+                    dispatchJsRemoteKey("home");
+                    return true;
+                }
+                if (isTelevisionDevice()) {
+                    if (code == KeyEvent.KEYCODE_DPAD_LEFT) { dispatchJsRemoteKey("left"); return true; }
+                    if (code == KeyEvent.KEYCODE_DPAD_RIGHT) { dispatchJsRemoteKey("right"); return true; }
+                    if (code == KeyEvent.KEYCODE_DPAD_UP) { dispatchJsRemoteKey("up"); return true; }
+                    if (code == KeyEvent.KEYCODE_DPAD_DOWN) { dispatchJsRemoteKey("down"); return true; }
+                    if (code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER) {
+                        dispatchJsRemoteKey("ok");
+                        return true;
+                    }
+                }
+            }
+            if (code == KeyEvent.KEYCODE_BACK) {
+                if (splashUp) {
+                    closeAndExitApp();
+                    return true;
+                }
+                if (webView != null) {
+                    webView.evaluateJavascript(
+                            "(function(){var m=document.getElementById('cfg-modal');if(m&&m.classList.contains('open')){m.classList.remove('open');return 'closed';}return 'open';})();",
+                            val -> {
+                                if (val == null || !val.contains("closed")) {
+                                    if (isTelevisionDevice()) showExitConfirmDialog();
+                                    else moveTaskToBack(true);
+                                }
+                            }
+                    );
+                    return true;
+                }
+            }
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
     private void applyImmersiveMode() {
         try {
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
@@ -955,6 +1050,11 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public String getConnectionMode() {
             return activeMode;
+        }
+
+        @JavascriptInterface
+        public boolean isTvDevice() {
+            return isTelevisionDevice();
         }
     }
 }
