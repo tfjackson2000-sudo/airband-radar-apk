@@ -24,6 +24,8 @@ import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
 import android.view.Gravity;
 import android.view.View;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebChromeClient;
@@ -177,9 +179,7 @@ public class MainActivity extends Activity {
                     try {
                         tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
                             @Override
-                            public void onStart(String utteranceId) {
-                                ensureWebViewAudioAlive();
-                            }
+                            public void onStart(String utteranceId) {}
 
                             @Override
                             public void onDone(String utteranceId) {
@@ -188,11 +188,6 @@ public class MainActivity extends Activity {
 
                             @Override
                             public void onError(String utteranceId) {
-                                ensureWebViewAudioAlive();
-                            }
-
-                            @Override
-                            public void onStop(String utteranceId, boolean interrupted) {
                                 ensureWebViewAudioAlive();
                             }
                         });
@@ -232,7 +227,6 @@ public class MainActivity extends Activity {
             } else {
                 res = tts.speak(clean, TextToSpeech.QUEUE_FLUSH, null);
             }
-            mainHandler.postDelayed(this::ensureWebViewAudioAlive, 120L);
             if (res != TextToSpeech.SUCCESS) {
                 initTTS();
             }
@@ -243,7 +237,6 @@ public class MainActivity extends Activity {
         try {
             if (tts != null) tts.stop();
         } catch (Exception ignored) {}
-        ensureWebViewAudioAlive();
     }
 
     private LinearLayout buildSplashOverlay() {
@@ -787,6 +780,7 @@ public class MainActivity extends Activity {
 
     private void applyImmersiveMode() {
         try {
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
             getWindow().getDecorView().setSystemUiVisibility(
                     View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
                             | View.SYSTEM_UI_FLAG_FULLSCREEN
@@ -795,6 +789,13 @@ public class MainActivity extends Activity {
                             | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
                             | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
             );
+            if (Build.VERSION.SDK_INT >= 30) {
+                WindowInsetsController ic = getWindow().getInsetsController();
+                if (ic != null) {
+                    ic.hide(WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
+                    ic.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                }
+            }
         } catch (Exception ignored) {}
     }
 
