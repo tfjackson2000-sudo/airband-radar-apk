@@ -3,6 +3,8 @@ plugins {
 }
 
 def runNum = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInteger()
+def ksPath = System.getenv("AIRBAND_KEYSTORE_PATH") ?: System.getenv("PROSCAN_KEYSTORE_PATH")
+def hasReleaseKeystore = ksPath != null && !ksPath.trim().isEmpty() && file(ksPath).exists()
 
 android {
     namespace 'com.proscan.airbandradar'
@@ -16,9 +18,23 @@ android {
         versionName "1.0.${runNum}"
     }
 
+    signingConfigs {
+        release {
+            if (hasReleaseKeystore) {
+                storeFile file(ksPath)
+                storePassword System.getenv("AIRBAND_KEYSTORE_PASSWORD") ?: (System.getenv("PROSCAN_KEYSTORE_PASSWORD") ?: "proscan123")
+                keyAlias System.getenv("AIRBAND_KEY_ALIAS") ?: (System.getenv("PROSCAN_KEY_ALIAS") ?: "proscan")
+                keyPassword System.getenv("AIRBAND_KEY_PASSWORD") ?: (System.getenv("PROSCAN_KEY_PASSWORD") ?: (System.getenv("AIRBAND_KEYSTORE_PASSWORD") ?: (System.getenv("PROSCAN_KEYSTORE_PASSWORD") ?: "proscan123")))
+            }
+        }
+    }
+
     buildTypes {
         release {
             minifyEnabled false
+            if (hasReleaseKeystore) {
+                signingConfig signingConfigs.release
+            }
         }
     }
     compileOptions {

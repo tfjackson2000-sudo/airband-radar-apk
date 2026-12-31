@@ -61,11 +61,34 @@ jobs:
         with:
           gradle-version: '8.5'
 
+      - name: Decode Release Keystore (if configured)
+        id: keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.AIRBAND_KEYSTORE_B64 || secrets.PROSCAN_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | tr -d '\r\n' | base64 -d > "$GITHUB_WORKSPACE/airband-release.keystore"
+            echo "has_keystore=true" >> "$GITHUB_OUTPUT"
+            echo "ks_path=$GITHUB_WORKSPACE/airband-release.keystore" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_keystore=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Build APK
+        env:
+          AIRBAND_KEYSTORE_PATH: ${{ steps.keystore.outputs.ks_path }}
+          AIRBAND_KEYSTORE_PASSWORD: ${{ secrets.AIRBAND_KEYSTORE_PASSWORD || secrets.PROSCAN_KEYSTORE_PASSWORD }}
+          AIRBAND_KEY_ALIAS: ${{ secrets.AIRBAND_KEY_ALIAS || secrets.PROSCAN_KEY_ALIAS }}
+          AIRBAND_KEY_PASSWORD: ${{ secrets.AIRBAND_KEY_PASSWORD || secrets.PROSCAN_KEY_PASSWORD }}
         run: |
           mkdir -p dist
-          gradle assembleDebug
-          cp app/build/outputs/apk/debug/app-debug.apk dist/Airband-Radar.apk
+          if [ "${{ steps.keystore.outputs.has_keystore }}" = "true" ]; then
+            gradle assembleRelease
+            cp app/build/outputs/apk/release/app-release.apk dist/Airband-Radar.apk
+          else
+            gradle assembleDebug
+            cp app/build/outputs/apk/debug/app-debug.apk dist/Airband-Radar.apk
+          fi
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
@@ -78,5 +101,5 @@ jobs:
         with:
           tag_name: latest-apk
           name: Latest Airband Radar APK
-          body: "Version 1.0.${{ github.run_number }}. Tap Airband-Radar.apk below under Assets to download & install directly!"
+          body: "Version 1.0.${{ github.run_number }} (Signed release: ${{ steps.keystore.outputs.has_keystore }}). Tap Airband-Radar.apk below under Assets to download & update directly!"
           files: dist/Airband-Radar.apk
