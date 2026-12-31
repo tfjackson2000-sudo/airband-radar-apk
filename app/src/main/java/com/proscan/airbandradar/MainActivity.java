@@ -23,6 +23,7 @@ import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.MediaStore;
+import android.provider.Settings;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
 import android.view.Gravity;
@@ -42,15 +43,19 @@ import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.BufferedInputStream;
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
@@ -60,12 +65,14 @@ import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public class MainActivity extends Activity {
 
     private static final int REQ_LOAD_JSON = 901;
+    private static final int REQ_INSTALL_UNKNOWN = 902;
     private static final String DEFAULT_LOCAL_URL = "http://192.168.1.31:5080";
     private static final String DEFAULT_TAILSCALE_URL = "http://100.85.223.120:5080";
     private static final String GITHUB_RELEASES_API = "https://api.github.com/repos/tfjackson2000-sudo/airband-radar-apk/releases/tags/latest-apk";
@@ -80,6 +87,7 @@ public class MainActivity extends Activity {
     private volatile String activeUrl = "";
     private volatile String activeMode = "LOCAL";
     private volatile boolean bgAudioActive = false;
+    private File pendingInstallApkFile = null;
     private TextToSpeech tts = null;
     private volatile boolean ttsReady = false;
     private String lastSpokenText = "";
@@ -635,6 +643,18 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_INSTALL_UNKNOWN) {
+            if (pendingInstallApkFile != null && pendingInstallApkFile.exists()) {
+                File f = pendingInstallApkFile;
+                pendingInstallApkFile = null;
+                if (Build.VERSION.SDK_INT < 26 || getPackageManager().canRequestPackageInstalls()) {
+                    launchApkInstaller(f);
+                } else {
+                    Toast.makeText(this, "Install permission not enabled yet", Toast.LENGTH_SHORT).show();
+                }
+            }
+            return;
+        }
         if (requestCode == REQ_LOAD_JSON && resultCode == RESULT_OK && data != null && data.getData() != null) {
             try (InputStream is = getContentResolver().openInputStream(data.getData())) {
                 if (is != null) {
@@ -751,24 +771,14 @@ public class MainActivity extends Activity {
                     AlertDialog.Builder dlg = new AlertDialog.Builder(MainActivity.this);
                     if (hasNewer) {
                         dlg.setTitle("Update Available: v" + fRemote)
-                                .setMessage("A newer Airband Radar APK is ready.\n\nInstalled: v" + fInstalled + "\nLatest on GitHub: v" + fRemote + "\n\nTap Download APK to install the update.")
-                                .setPositiveButton("Download APK", (d, w) -> {
-                                    try {
-                                        startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(fUrl)));
-                                    } catch (Exception e) {
-                                        Toast.makeText(MainActivity.this, "Could not open download link", Toast.LENGTH_SHORT).show();
-                                    }
-                                })
+                                .setMessage("A newer Airband Radar APK is ready.\n\nInstalled: v" + fInstalled + "\nLatest on GitHub: v" + fRemote + "\n\nTap Download & Install to update inside the app.")
+                                .setPositiveButton("Download & Install", (d, w) -> startInAppApkDownload(fUrl, fRemote))
                                 .setNegativeButton("Later", null);
                     } else {
                         dlg.setTitle("Up to Date (v" + fInstalled + ")")
                                 .setMessage("You already have the latest release.\n\nInstalled: v" + fInstalled + "\nGitHub Release: v" + fRemote)
                                 .setPositiveButton("OK", null)
-                                .setNeutralButton("Re-download APK", (d, w) -> {
-                                    try {
-                                        startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(fUrl)));
-                                    } catch (Exception ignored) {}
-                                });
+                                .setNeutralButton("Re-download & Install", (d, w) -> startInAppApkDownload(fUrl, fRemote));
                     }
                     dlg.show();
                 });
@@ -780,6 +790,183 @@ public class MainActivity extends Activity {
                 }
             }
         });
+    }
+
+    private HttpURLConnection openWithRedirects(String urlStr, int connectMs, int readMs) throws IOException {
+        String current = urlStr;
+        for (int hops = 0; hops < 6; hops++) {
+            HttpURLConnection c = (HttpURLConnection) new URL(current).openConnection();
+            c.setRequestMethod("GET");
+            c.setInstanceFollowRedirects(false);
+            c.setUseCaches(false);
+            c.setConnectTimeout(connectMs);
+            c.setReadTimeout(readMs);
+            c.setRequestProperty("User-Agent", "Airband-Radar-APK/" + getInstalledVersionName());
+            c.setRequestProperty("Cache-Control", "no-cache");
+            int status = c.getResponseCode();
+            if (status == HttpURLConnection.HTTP_MOVED_PERM
+                    || status == HttpURLConnection.HTTP_MOVED_TEMP
+                    || status == HttpURLConnection.HTTP_SEE_OTHER
+                    || status == 307
+                    || status == 308) {
+                String loc = c.getHeaderField("Location");
+                c.disconnect();
+                if (loc == null || loc.isEmpty()) throw new IOException("Redirect without Location");
+                current = new URL(new URL(current), loc).toString();
+            } else {
+                return c;
+            }
+        }
+        throw new IOException("Too many redirects");
+    }
+
+    private boolean isValidApkFile(File f) {
+        if (f == null || !f.exists() || f.length() < 5000L) return false;
+        try (FileInputStream fis = new FileInputStream(f)) {
+            return fis.read() == 'P' && fis.read() == 'K';
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private void startInAppApkDownload(final String apkUrl, final String versionLabel) {
+        final float d = getResources().getDisplayMetrics().density;
+        LinearLayout lay = new LinearLayout(this);
+        lay.setOrientation(LinearLayout.VERTICAL);
+        lay.setPadding((int) (20 * d), (int) (16 * d), (int) (20 * d), (int) (8 * d));
+
+        final TextView statusTv = new TextView(this);
+        statusTv.setText("Connecting to GitHub Releases...");
+        statusTv.setTextSize(14f);
+        lay.addView(statusTv);
+
+        final ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        bar.setMax(100);
+        bar.setIndeterminate(true);
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        blp.topMargin = (int) (12 * d);
+        lay.addView(bar, blp);
+
+        final AtomicBoolean cancelled = new AtomicBoolean(false);
+        final AlertDialog progDlg = new AlertDialog.Builder(this)
+                .setTitle("Downloading v" + (versionLabel != null ? versionLabel : "Latest"))
+                .setView(lay)
+                .setCancelable(false)
+                .setNegativeButton("Cancel", (dlg, w) -> cancelled.set(true))
+                .create();
+        progDlg.show();
+
+        executor.execute(() -> {
+            HttpURLConnection conn = null;
+            File tmpFile = null;
+            try {
+                File dir = new File(getCacheDir(), ApkFileProvider.APK_DIR);
+                if (!dir.exists() && !dir.mkdirs()) throw new IOException("Cannot create updates folder");
+                tmpFile = new File(dir, ApkFileProvider.APK_NAME + ".tmp");
+                File outFile = new File(dir, ApkFileProvider.APK_NAME);
+                if (tmpFile.exists()) tmpFile.delete();
+
+                conn = openWithRedirects(apkUrl, 15000, 45000);
+                int code = conn.getResponseCode();
+                if (code < 200 || code >= 300) throw new IOException("HTTP " + code);
+
+                long total = Build.VERSION.SDK_INT >= 24 ? conn.getContentLengthLong() : conn.getContentLength();
+                long read = 0L;
+                int lastPct = -1;
+                try (InputStream in = new BufferedInputStream(conn.getInputStream());
+                     FileOutputStream out = new FileOutputStream(tmpFile)) {
+                    byte[] buf = new byte[8192];
+                    int n;
+                    while ((n = in.read(buf)) != -1) {
+                        if (cancelled.get()) throw new IOException("Download cancelled");
+                        out.write(buf, 0, n);
+                        read += n;
+                        final long fRead = read;
+                        final long fTotal = total;
+                        final int pct = fTotal > 0 ? (int) Math.min(100, (fRead * 100L) / fTotal) : -1;
+                        if (pct != lastPct || fTotal <= 0) {
+                            lastPct = pct;
+                            mainHandler.post(() -> {
+                                if (fTotal > 0) {
+                                    bar.setIndeterminate(false);
+                                    bar.setProgress(pct);
+                                    statusTv.setText(String.format(Locale.UK, "Downloading... %d%% (%d KB / %d KB)",
+                                            pct, Math.max(1, fRead / 1024), Math.max(1, fTotal / 1024)));
+                                } else {
+                                    statusTv.setText(String.format(Locale.UK, "Downloading... %d KB", Math.max(1, fRead / 1024)));
+                                }
+                            });
+                        }
+                    }
+                    out.flush();
+                }
+
+                if (!isValidApkFile(tmpFile)) {
+                    tmpFile.delete();
+                    throw new IOException("Downloaded file is not a valid APK");
+                }
+                if (outFile.exists()) outFile.delete();
+                if (!tmpFile.renameTo(outFile)) throw new IOException("Could not save downloaded APK");
+
+                final File readyFile = outFile;
+                mainHandler.post(() -> {
+                    try { progDlg.dismiss(); } catch (Exception ignored) {}
+                    installDownloadedApk(readyFile);
+                });
+            } catch (Exception e) {
+                if (tmpFile != null && tmpFile.exists()) {
+                    try { tmpFile.delete(); } catch (Exception ignored) {}
+                }
+                final boolean wasCancelled = cancelled.get();
+                final String errMsg = e.getMessage();
+                mainHandler.post(() -> {
+                    try { progDlg.dismiss(); } catch (Exception ignored) {}
+                    if (!wasCancelled) {
+                        Toast.makeText(MainActivity.this, "Update download failed: " + errMsg, Toast.LENGTH_LONG).show();
+                    }
+                });
+            } finally {
+                if (conn != null) {
+                    try { conn.disconnect(); } catch (Exception ignored) {}
+                }
+            }
+        });
+    }
+
+    private void installDownloadedApk(final File apkFile) {
+        if (apkFile == null || !apkFile.exists()) return;
+        if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
+            pendingInstallApkFile = apkFile;
+            new AlertDialog.Builder(this)
+                    .setTitle("Allow App Updates")
+                    .setMessage("Please enable \"Allow from this source\" for Airband Radar so it can install updates directly inside the app.")
+                    .setPositiveButton("Open Settings", (d, w) -> {
+                        try {
+                            Intent i = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                    Uri.parse("package:" + getPackageName()));
+                            startActivityForResult(i, REQ_INSTALL_UNKNOWN);
+                        } catch (Exception e) {
+                            Toast.makeText(this, "Could not open install settings", Toast.LENGTH_SHORT).show();
+                        }
+                    })
+                    .setNegativeButton("Cancel", null)
+                    .show();
+            return;
+        }
+        launchApkInstaller(apkFile);
+    }
+
+    private void launchApkInstaller(final File apkFile) {
+        try {
+            Uri apkUri = ApkFileProvider.getApkUri();
+            Intent intent = new Intent(Intent.ACTION_VIEW);
+            intent.setDataAndType(apkUri, "application/vnd.android.package-archive");
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(intent);
+        } catch (Exception e) {
+            Toast.makeText(this, "Could not launch installer: " + e.getMessage(), Toast.LENGTH_LONG).show();
+        }
     }
 
     private void setBgServiceRunning(final boolean enable) {
