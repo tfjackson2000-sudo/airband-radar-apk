@@ -2,18 +2,24 @@ package com.proscan.airbandradar;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ContentUris;
+import android.content.ContentValues;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
+import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
 import android.media.AudioAttributes;
 import android.media.AudioManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.MediaStore;
 import android.speech.tts.TextToSpeech;
 import android.view.Gravity;
 import android.view.View;
@@ -36,7 +42,11 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
@@ -48,6 +58,7 @@ import java.util.regex.Pattern;
 
 public class MainActivity extends Activity {
 
+    private static final int REQ_LOAD_JSON = 901;
     private static final String DEFAULT_LOCAL_URL = "http://192.168.1.31:5080";
     private static final String DEFAULT_TAILSCALE_URL = "http://100.85.223.120:5080";
     private static final String GITHUB_RELEASES_API = "https://api.github.com/repos/tfjackson2000-sudo/airband-radar-apk/releases/tags/latest-apk";
@@ -70,6 +81,14 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        try {
+            int darkBg = Color.parseColor("#050A12");
+            getWindow().setBackgroundDrawable(new ColorDrawable(darkBg));
+            if (Build.VERSION.SDK_INT >= 21) {
+                getWindow().setStatusBarColor(darkBg);
+                getWindow().setNavigationBarColor(darkBg);
+            }
+        } catch (Exception ignored) {}
         setVolumeControlStream(AudioManager.STREAM_MUSIC);
         prefs = getSharedPreferences("airband_radar_prefs", MODE_PRIVATE);
 
@@ -325,36 +344,36 @@ public class MainActivity extends Activity {
     }
 
     private void injectAppControls(WebView wv) {
+        String savedCfg = prefs.getString("saved_radar_cfg_json", "");
         String js = "(function(){"
                 + "try{"
                 + "var wb=document.getElementById('btn-wake');"
                 + "if(wb){wb.textContent='AWAKE';wb.classList.add('on');}"
-                + "var pills=document.querySelector('.pills');"
-                + "if(pills){"
+                + "var host=document.getElementById('app-win-controls')||document.querySelector('.pills');"
+                + "if(host){"
+                + "  if(host.id==='app-win-controls')host.style.display='flex';"
                 + "  var nb=document.getElementById('btn-apk-net');"
                 + "  if(!nb){"
                 + "    nb=document.createElement('button');"
-                + "    nb.id='btn-apk-net';nb.type='button';nb.className='pill btn';"
+                + "    nb.id='btn-apk-net';nb.type='button';nb.className='win-btn net-btn';"
                 + "    nb.onclick=function(){if(window.AirbandApp)window.AirbandApp.openServerDialog();};"
-                + "    pills.appendChild(nb);"
+                + "    host.appendChild(nb);"
                 + "  }"
                 + "  nb.textContent=" + JSONObject.quote(activeMode) + ";"
                 + "  if(!document.getElementById('btn-apk-min')){"
                 + "    var mb=document.createElement('button');"
-                + "    mb.id='btn-apk-min';mb.type='button';mb.className='pill btn min-btn';"
+                + "    mb.id='btn-apk-min';mb.type='button';mb.className='win-btn min-btn';"
                 + "    mb.textContent='MIN';mb.title='Minimise App';"
-                + "    mb.style.cssText='background:linear-gradient(180deg,#f59e0b 0%,#b45309 100%);border-color:#fcd34d;color:#fff;box-shadow:0 0 8px rgba(245,158,11,0.45);';"
                 + "    mb.onclick=function(){"
                 + "      if(navigator.vibrate)try{navigator.vibrate(20);}catch(e){}"
                 + "      if(window.AirbandApp&&window.AirbandApp.minimizeApp)window.AirbandApp.minimizeApp();"
                 + "    };"
-                + "    pills.appendChild(mb);"
+                + "    host.appendChild(mb);"
                 + "  }"
                 + "  if(!document.getElementById('btn-apk-exit')){"
                 + "    var eb=document.createElement('button');"
-                + "    eb.id='btn-apk-exit';eb.type='button';eb.className='pill btn exit-btn';"
+                + "    eb.id='btn-apk-exit';eb.type='button';eb.className='win-btn exit-btn';"
                 + "    eb.textContent='EXIT';eb.title='Clean Exit App';"
-                + "    eb.style.cssText='background:linear-gradient(180deg,#ef4444 0%,#b91c1c 100%);border-color:#fca5a5;color:#fff;box-shadow:0 0 8px rgba(239,68,68,0.55);';"
                 + "    eb.onclick=function(){"
                 + "      if(typeof window.__airbandCleanExit==='function'){window.__airbandCleanExit();return;}"
                 + "      try{var la=document.getElementById('live-audio');if(la){la.pause();la.removeAttribute('src');la.load();}}catch(e){}"
@@ -362,8 +381,12 @@ public class MainActivity extends Activity {
                 + "      if(navigator.vibrate)try{navigator.vibrate(25);}catch(e){}"
                 + "      if(window.AirbandApp&&window.AirbandApp.exitApp)window.AirbandApp.exitApp();"
                 + "    };"
-                + "    pills.appendChild(eb);"
+                + "    host.appendChild(eb);"
                 + "  }"
+                + "}"
+                + "var savedJson=" + JSONObject.quote(savedCfg) + ";"
+                + "if(savedJson&&typeof window.__applyRestoredSettingsJson==='function'){"
+                + "  window.__applyRestoredSettingsJson(savedJson,false);"
                 + "}"
                 + "if(typeof window.__syncAirbandApkUi==='function'){"
                 + "  window.__syncAirbandApkUi();"
@@ -395,6 +418,173 @@ public class MainActivity extends Activity {
                 + "}catch(e){}"
                 + "})();";
         wv.evaluateJavascript(js, null);
+    }
+
+    private void saveBackupJsonToDownloads(final String cfgJson, final boolean showToast) {
+        try {
+            String cleanCfg = (cfgJson != null && !cfgJson.trim().isEmpty())
+                    ? cfgJson.trim()
+                    : prefs.getString("saved_radar_cfg_json", "{}");
+            JSONObject cfgObj;
+            try {
+                cfgObj = new JSONObject(cleanCfg);
+            } catch (Exception ignored) {
+                cfgObj = new JSONObject();
+            }
+
+            JSONObject root = new JSONObject();
+            root.put("app", "AirbandRadar");
+            root.put("version", getInstalledVersionName());
+            root.put("saved_at", System.currentTimeMillis());
+            root.put("local_url", prefs.getString("local_url", DEFAULT_LOCAL_URL));
+            root.put("tailscale_url", prefs.getString("tailscale_url", DEFAULT_TAILSCALE_URL));
+            root.put("tts_enabled", prefs.getBoolean("tts_enabled", cfgObj.optBoolean("ttsOn", false)));
+            root.put("radar_settings", cfgObj);
+
+            prefs.edit()
+                    .putString("saved_radar_cfg_json", cfgObj.toString())
+                    .putString("last_backup_json", root.toString())
+                    .apply();
+
+            byte[] bytes = root.toString(2).getBytes(StandardCharsets.UTF_8);
+            boolean written = false;
+            if (Build.VERSION.SDK_INT >= 29) {
+                Uri collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
+                try {
+                    Cursor c = getContentResolver().query(
+                            collection,
+                            new String[]{MediaStore.MediaColumns._ID},
+                            MediaStore.MediaColumns.DISPLAY_NAME + " LIKE ?",
+                            new String[]{"airband_radar_backup%"},
+                            null
+                    );
+                    if (c != null) {
+                        while (c.moveToNext()) {
+                            long id = c.getLong(0);
+                            Uri delUri = ContentUris.withAppendedId(collection, id);
+                            try { getContentResolver().delete(delUri, null, null); } catch (Exception ignored) {}
+                        }
+                        c.close();
+                    }
+                } catch (Exception ignored) {}
+
+                ContentValues values = new ContentValues();
+                values.put(MediaStore.MediaColumns.DISPLAY_NAME, "airband_radar_backup.json");
+                values.put(MediaStore.MediaColumns.MIME_TYPE, "application/json");
+                values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+                values.put(MediaStore.MediaColumns.IS_PENDING, 1);
+
+                Uri uri = getContentResolver().insert(collection, values);
+                if (uri != null) {
+                    try (OutputStream os = getContentResolver().openOutputStream(uri, "w")) {
+                        if (os != null) {
+                            os.write(bytes);
+                            written = true;
+                        }
+                    }
+                    values.clear();
+                    values.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                    getContentResolver().update(uri, values, null, null);
+                }
+            }
+
+            if (!written) {
+                File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                if (!dir.exists()) dir.mkdirs();
+                File file = new File(dir, "airband_radar_backup.json");
+                if (file.exists()) file.delete();
+                try (FileOutputStream fos = new FileOutputStream(file)) {
+                    fos.write(bytes);
+                }
+            }
+
+            if (showToast) {
+                Toast.makeText(this, "Saved settings & URLs to Downloads/airband_radar_backup.json", Toast.LENGTH_LONG).show();
+            }
+        } catch (Exception e) {
+            if (showToast) {
+                Toast.makeText(this, "Backup error: " + e.getMessage(), Toast.LENGTH_LONG).show();
+            }
+        }
+    }
+
+    private void openBackupJsonPicker() {
+        try {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("*/*");
+            startActivityForResult(intent, REQ_LOAD_JSON);
+        } catch (Exception e) {
+            Toast.makeText(this, "Could not open file picker", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void restoreFromJsonString(final String jsonStr) {
+        try {
+            JSONObject root = new JSONObject(jsonStr);
+            String loc = cleanUrl(root.optString("local_url", ""));
+            String ts = cleanUrl(root.optString("tailscale_url", ""));
+            JSONObject radarCfg = root.optJSONObject("radar_settings");
+            if (radarCfg == null && (root.has("mapMode") || root.has("zoomMode") || root.has("ttsMode"))) {
+                radarCfg = root;
+            }
+
+            String prevLoc = prefs.getString("local_url", DEFAULT_LOCAL_URL);
+            String prevTs = prefs.getString("tailscale_url", DEFAULT_TAILSCALE_URL);
+            boolean urlsChanged = false;
+
+            SharedPreferences.Editor ed = prefs.edit();
+            if (!loc.isEmpty()) {
+                ed.putString("local_url", loc);
+                if (!loc.equals(prevLoc)) urlsChanged = true;
+            }
+            if (!ts.isEmpty()) {
+                ed.putString("tailscale_url", ts);
+                if (!ts.equals(prevTs)) urlsChanged = true;
+            }
+            if (root.has("tts_enabled")) {
+                ed.putBoolean("tts_enabled", root.optBoolean("tts_enabled", false));
+            } else if (radarCfg != null && radarCfg.has("ttsOn")) {
+                ed.putBoolean("tts_enabled", radarCfg.optBoolean("ttsOn", false));
+            }
+            String cfgStr = "";
+            if (radarCfg != null) {
+                cfgStr = radarCfg.toString();
+                ed.putString("saved_radar_cfg_json", cfgStr);
+            }
+            ed.putString("last_backup_json", root.toString());
+            ed.apply();
+
+            Toast.makeText(this, "Airband Radar settings restored!", Toast.LENGTH_SHORT).show();
+            if (urlsChanged) {
+                connectSmart();
+            } else if (webView != null && !cfgStr.isEmpty()) {
+                final String applyJs = "try{if(typeof window.__applyRestoredSettingsJson==='function')window.__applyRestoredSettingsJson("
+                        + JSONObject.quote(cfgStr) + ",true);}catch(e){}";
+                webView.evaluateJavascript(applyJs, null);
+            }
+        } catch (Exception e) {
+            Toast.makeText(this, "Invalid Airband Radar JSON backup file", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_LOAD_JSON && resultCode == RESULT_OK && data != null && data.getData() != null) {
+            try (InputStream is = getContentResolver().openInputStream(data.getData())) {
+                if (is != null) {
+                    StringBuilder sb = new StringBuilder();
+                    try (BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
+                        String line;
+                        while ((line = br.readLine()) != null) sb.append(line);
+                    }
+                    restoreFromJsonString(sb.toString());
+                }
+            } catch (Exception e) {
+                Toast.makeText(this, "Failed to read backup file", Toast.LENGTH_SHORT).show();
+            }
+        }
     }
 
     private void showServerConfigDialog() {
@@ -627,6 +817,32 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void setTtsEnabled(final boolean enabled) {
             prefs.edit().putBoolean("tts_enabled", enabled).apply();
+        }
+
+        @JavascriptInterface
+        public String getSavedSettingsJson() {
+            return prefs.getString("saved_radar_cfg_json", "");
+        }
+
+        @JavascriptInterface
+        public void saveSettingsJson(final String cfgJson) {
+            if (cfgJson == null || cfgJson.trim().isEmpty()) return;
+            SharedPreferences.Editor ed = prefs.edit().putString("saved_radar_cfg_json", cfgJson.trim());
+            try {
+                JSONObject jo = new JSONObject(cfgJson);
+                if (jo.has("ttsOn")) ed.putBoolean("tts_enabled", jo.optBoolean("ttsOn", false));
+            } catch (Exception ignored) {}
+            ed.apply();
+        }
+
+        @JavascriptInterface
+        public void exportBackupJson(final String cfgJson) {
+            mainHandler.post(() -> saveBackupJsonToDownloads(cfgJson, true));
+        }
+
+        @JavascriptInterface
+        public void importBackupJson() {
+            mainHandler.post(MainActivity.this::openBackupJsonPicker);
         }
 
         @JavascriptInterface
