@@ -3,11 +3,13 @@ package com.proscan.airbandradar;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.UiModeManager;
+import android.content.BroadcastReceiver;
 import android.content.ComponentName;
 import android.content.ContentUris;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
@@ -17,6 +19,7 @@ import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
 import android.media.AudioManager;
 import android.net.ConnectivityManager;
 import android.net.Network;
@@ -99,6 +102,13 @@ public class MainActivity extends Activity {
     private volatile String activeUrl = "";
     private volatile String activeMode = "LOCAL";
     private volatile boolean bgAudioActive = false;
+    private volatile boolean isActivityResumed = false;
+    private volatile boolean hasAudioFocus = false;
+    private volatile boolean focusDucked = false;
+    private volatile boolean focusTransientLost = false;
+    private AudioManager audioManager = null;
+    private AudioFocusRequest phoneFocusRequest = null;
+    private BroadcastReceiver noisyReceiver = null;
     private volatile boolean waitingForTailscaleReturn = false;
     private volatile boolean usedTailscaleThisSession = false;
     private volatile boolean isOfflineOverlayVisible = false;
@@ -159,6 +169,8 @@ public class MainActivity extends Activity {
             }
         } catch (Exception ignored) {}
         setVolumeControlStream(AudioManager.STREAM_MUSIC);
+        audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+        registerNoisyAudioReceiver();
         prefs = getSharedPreferences("airband_radar_prefs", MODE_PRIVATE);
         if (Build.VERSION.SDK_INT >= 33) {
             try {
@@ -284,10 +296,161 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) {}
     }
 
+    private final AudioManager.OnAudioFocusChangeListener phoneFocusListener = change -> {
+        if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
+            focusDucked = true;
+            stopNativeTts();
+            dispatchWebAudioFocusState("duck");
+        } else if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+            focusTransientLost = true;
+            focusDucked = false;
+            stopNativeTts();
+            dispatchWebAudioFocusState("mute");
+        } else if (change == AudioManager.AUDIOFOCUS_GAIN) {
+            hasAudioFocus = true;
+            focusDucked = false;
+            focusTransientLost = false;
+            dispatchWebAudioFocusState("normal");
+            ensureWebViewAudioAlive();
+        } else if (change == AudioManager.AUDIOFOCUS_LOSS) {
+            hasAudioFocus = false;
+            focusDucked = false;
+            focusTransientLost = false;
+            stopNativeTts();
+            abandonPhoneAudioFocus();
+            dispatchWebAudioFocusLost();
+        }
+    };
+
+    private boolean requestPhoneAudioFocus() {
+        if (audioManager == null) return true;
+        try {
+            if (Build.VERSION.SDK_INT >= 26) {
+                if (phoneFocusRequest != null) {
+                    try { audioManager.abandonAudioFocusRequest(phoneFocusRequest); } catch (Exception ignored) {}
+                }
+                AudioAttributes attrs = new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build();
+                phoneFocusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                        .setAudioAttributes(attrs)
+                        .setWillPauseWhenDucked(false)
+                        .setAcceptsDelayedFocusGain(true)
+                        .setOnAudioFocusChangeListener(phoneFocusListener, mainHandler)
+                        .build();
+                int res = audioManager.requestAudioFocus(phoneFocusRequest);
+                if (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                    hasAudioFocus = true;
+                    focusDucked = false;
+                    focusTransientLost = false;
+                    return true;
+                }
+                if (res == AudioManager.AUDIOFOCUS_REQUEST_DELAYED) {
+                    hasAudioFocus = false;
+                    focusTransientLost = true;
+                    dispatchWebAudioFocusState("mute");
+                    return true;
+                }
+                hasAudioFocus = false;
+                return false;
+            } else {
+                int res = audioManager.requestAudioFocus(phoneFocusListener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN);
+                hasAudioFocus = (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED);
+                focusDucked = false;
+                focusTransientLost = false;
+                return hasAudioFocus;
+            }
+        } catch (Exception ignored) {
+            return true;
+        }
+    }
+
+    private void abandonPhoneAudioFocus() {
+        hasAudioFocus = false;
+        focusDucked = false;
+        focusTransientLost = false;
+        if (audioManager == null) return;
+        try {
+            if (Build.VERSION.SDK_INT >= 26 && phoneFocusRequest != null) {
+                audioManager.abandonAudioFocusRequest(phoneFocusRequest);
+                phoneFocusRequest = null;
+            } else {
+                audioManager.abandonAudioFocus(phoneFocusListener);
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void dispatchWebAudioFocusState(final String mode) {
+        mainHandler.post(() -> {
+            if (webView != null) {
+                try {
+                    webView.evaluateJavascript(
+                            "try{if(window.__setAudioFocusState)window.__setAudioFocusState(" + JSONObject.quote(mode) + ");}catch(e){}",
+                            null
+                    );
+                } catch (Exception ignored) {}
+            }
+        });
+    }
+
+    private void dispatchWebAudioFocusLost() {
+        mainHandler.post(() -> {
+            bgAudioActive = false;
+            sPhoneLiveAudioActive = false;
+            if (!AirbandAutoMediaService.isAutoStreamingStatic()) {
+                AudioKeepAliveService.stopServiceSafely(this);
+            }
+            if (webView != null) {
+                try {
+                    webView.evaluateJavascript(
+                            "try{if(window.__onAudioFocusLost)window.__onAudioFocusLost();}catch(e){}",
+                            null
+                    );
+                } catch (Exception ignored) {}
+            }
+        });
+    }
+
+    private void registerNoisyAudioReceiver() {
+        try {
+            noisyReceiver = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    if (intent != null && AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(intent.getAction())) {
+                        if (bgAudioActive) {
+                            stopNativeTts();
+                            abandonPhoneAudioFocus();
+                            dispatchWebAudioFocusLost();
+                        }
+                    }
+                }
+            };
+            IntentFilter f = new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY);
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(noisyReceiver, f, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                registerReceiver(noisyReceiver, f);
+            }
+        } catch (Exception ignored) {}
+    }
+
     private void speakNativeTts(final String rawText, final boolean force) {
         if (rawText == null) return;
         final String clean = rawText.trim();
         if (clean.isEmpty()) return;
+        if (!force) {
+            if (focusTransientLost || focusDucked) return;
+            if (bgAudioActive) {
+                if (!hasAudioFocus) return;
+            } else {
+                // If live audio is OFF, only allow TTS when app is visible AND no other audio/radio app is active
+                if (!isActivityResumed) return;
+                try {
+                    if (audioManager != null && audioManager.isMusicActive()) return;
+                } catch (Exception ignored) {}
+            }
+        }
         long now = System.currentTimeMillis();
         if (!force && clean.equalsIgnoreCase(lastSpokenText) && (now - lastSpokenMs) < 1500L) {
             return;
@@ -1242,18 +1405,29 @@ public class MainActivity extends Activity {
     }
 
     private void setBgServiceRunning(final boolean enable) {
-        bgAudioActive = enable;
-        sPhoneLiveAudioActive = enable;
         if (enable) {
             AirbandAutoMediaService.stopAutoStreamIfPhoneActive();
+            if (!requestPhoneAudioFocus()) {
+                dispatchWebAudioFocusLost();
+                return;
+            }
+            bgAudioActive = true;
+            sPhoneLiveAudioActive = true;
+            dispatchWebAudioFocusState(focusTransientLost ? "mute" : (focusDucked ? "duck" : "normal"));
             AudioKeepAliveService.updateNotificationState(
                     this,
                     "Airband Radar • Live Audio (" + activeMode + ")",
                     "Live scanner audio & TTS active in background",
                     true
             );
-        } else if (!AirbandAutoMediaService.isAutoStreamingStatic()) {
-            AudioKeepAliveService.stopServiceSafely(this);
+        } else {
+            bgAudioActive = false;
+            sPhoneLiveAudioActive = false;
+            stopNativeTts();
+            abandonPhoneAudioFocus();
+            if (!AirbandAutoMediaService.isAutoStreamingStatic()) {
+                AudioKeepAliveService.stopServiceSafely(this);
+            }
         }
     }
 
@@ -1414,6 +1588,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        isActivityResumed = true;
         applyImmersiveMode();
         if (waitingForTailscaleReturn || (isOfflineOverlayVisible && isVpnActive())) {
             waitingForTailscaleReturn = false;
@@ -1423,10 +1598,23 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onPause() {
+        isActivityResumed = false;
+        super.onPause();
+    }
+
+    @Override
     protected void onDestroy() {
+        isActivityResumed = false;
         if (sActiveInstance == this) sActiveInstance = null;
         sPhoneLiveAudioActive = false;
         mainHandler.removeCallbacks(networkTransitionTask);
+        try {
+            if (noisyReceiver != null) {
+                unregisterReceiver(noisyReceiver);
+                noisyReceiver = null;
+            }
+        } catch (Exception ignored) {}
         try {
             if (connectivityManager != null && networkCallback != null && Build.VERSION.SDK_INT >= 24) {
                 connectivityManager.unregisterNetworkCallback(networkCallback);
@@ -1434,6 +1622,7 @@ public class MainActivity extends Activity {
             }
         } catch (Exception ignored) {}
         setBgServiceRunning(false);
+        abandonPhoneAudioFocus();
         AudioKeepAliveService.setStopAudioCallback(null);
         try { executor.shutdownNow(); } catch (Exception ignored) {}
         try { if (tts != null) { tts.stop(); tts.shutdown(); tts = null; } } catch (Exception ignored) {}

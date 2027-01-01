@@ -1,8 +1,10 @@
 package com.proscan.airbandradar;
 
+import android.content.BroadcastReceiver;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
@@ -87,6 +89,10 @@ public class AirbandAutoMediaService extends MediaBrowserService {
     private SharedPreferences prefs;
     private AudioManager audioManager;
     private AudioFocusRequest focusRequest = null;
+    private BroadcastReceiver noisyReceiver = null;
+    private volatile boolean hasAudioFocus = false;
+    private volatile boolean focusDucked = false;
+    private volatile boolean focusTransientLost = false;
     private ConnectivityManager connectivityManager = null;
     private ConnectivityManager.NetworkCallback networkCallback = null;
 
@@ -151,15 +157,28 @@ public class AirbandAutoMediaService extends MediaBrowserService {
 
     private final AudioManager.OnAudioFocusChangeListener focusListener = change -> {
         if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
-            setLiveVolume(0.20f);
+            focusDucked = true;
+            stopCarTts();
+            applyVolumeToPlayers();
         } else if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
-            setLiveVolume(0.0f);
+            focusTransientLost = true;
+            focusDucked = false;
+            stopCarTts();
+            applyVolumeToPlayers();
         } else if (change == AudioManager.AUDIOFOCUS_GAIN) {
-            setLiveVolume(1.0f);
+            hasAudioFocus = true;
+            focusDucked = false;
+            focusTransientLost = false;
+            applyVolumeToPlayers();
             if (autoStreamWanted && livePlayer == null && !playingClip) {
                 startLiveStream(false);
             }
         } else if (change == AudioManager.AUDIOFOCUS_LOSS) {
+            hasAudioFocus = false;
+            focusDucked = false;
+            focusTransientLost = false;
+            stopCarTts();
+            stopClipPlayback(false);
             stopLiveStream(true);
         }
     };
@@ -208,6 +227,7 @@ public class AirbandAutoMediaService extends MediaBrowserService {
 
         initTts();
         registerNetworkCallback();
+        registerNoisyAudioReceiver();
         updateSessionDisplay("Swansea Airband Radar", "Tap Play for Live Bank 1 Audio", false, "scan");
 
         // Proactively warm Local / Tailscale VPN connection as soon as Android Auto binds!
@@ -231,6 +251,12 @@ public class AirbandAutoMediaService extends MediaBrowserService {
         AudioKeepAliveService.setAutoStopCallback(null);
         mainHandler.removeCallbacks(prepareWatchdogTask);
         mainHandler.removeCallbacks(networkChangeTask);
+        try {
+            if (noisyReceiver != null) {
+                unregisterReceiver(noisyReceiver);
+                noisyReceiver = null;
+            }
+        } catch (Exception ignored) {}
         try {
             if (connectivityManager != null && networkCallback != null && Build.VERSION.SDK_INT >= 24) {
                 connectivityManager.unregisterNetworkCallback(networkCallback);
@@ -304,7 +330,35 @@ public class AirbandAutoMediaService extends MediaBrowserService {
         } catch (Exception ignored) {}
     }
 
+    private void registerNoisyAudioReceiver() {
+        try {
+            noisyReceiver = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    if (intent != null && AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(intent.getAction())) {
+                        stopCarTts();
+                        stopClipPlayback(false);
+                        stopLiveStream(true);
+                    }
+                }
+            };
+            IntentFilter f = new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY);
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(noisyReceiver, f, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                registerReceiver(noisyReceiver, f);
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void stopCarTts() {
+        try {
+            if (tts != null) tts.stop();
+        } catch (Exception ignored) {}
+    }
+
     private void speakCarTts(final String text) {
+        if (!autoStreamWanted || !hasAudioFocus || focusTransientLost || focusDucked || playingClip) return;
         if (!prefs.getBoolean("tts_enabled", false)) return;
         if (tts == null || !ttsReady || text == null || text.trim().isEmpty()) return;
         try {
@@ -588,10 +642,16 @@ public class AirbandAutoMediaService extends MediaBrowserService {
 
     // ==================== LIVE STREAMING ENGINE (MEDIAPLAYER + AUDIO FOCUS) ====================
 
-    private boolean requestAudioFocusForStream() {
-        if (audioManager == null) return true;
+    private int requestAudioFocusForStream() {
+        if (audioManager == null) {
+            hasAudioFocus = true;
+            return AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+        }
         try {
             if (Build.VERSION.SDK_INT >= 26) {
+                if (focusRequest != null) {
+                    try { audioManager.abandonAudioFocusRequest(focusRequest); } catch (Exception ignored) {}
+                }
                 AudioAttributes attrs = new AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_MEDIA)
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
@@ -599,20 +659,38 @@ public class AirbandAutoMediaService extends MediaBrowserService {
                 focusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
                         .setAudioAttributes(attrs)
                         .setWillPauseWhenDucked(false)
-                        .setOnAudioFocusChangeListener(focusListener)
+                        .setAcceptsDelayedFocusGain(true)
+                        .setOnAudioFocusChangeListener(focusListener, mainHandler)
                         .build();
                 int res = audioManager.requestAudioFocus(focusRequest);
-                return res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED || res == AudioManager.AUDIOFOCUS_REQUEST_DELAYED;
+                if (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                    hasAudioFocus = true;
+                    focusDucked = false;
+                    focusTransientLost = false;
+                } else if (res == AudioManager.AUDIOFOCUS_REQUEST_DELAYED) {
+                    hasAudioFocus = false;
+                    focusTransientLost = true;
+                } else {
+                    hasAudioFocus = false;
+                }
+                return res;
             } else {
                 int res = audioManager.requestAudioFocus(focusListener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN);
-                return res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+                hasAudioFocus = (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED);
+                focusDucked = false;
+                focusTransientLost = false;
+                return res;
             }
         } catch (Exception ignored) {
-            return true;
+            hasAudioFocus = true;
+            return AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
         }
     }
 
     private void abandonAudioFocus() {
+        hasAudioFocus = false;
+        focusDucked = false;
+        focusTransientLost = false;
         if (audioManager == null) return;
         try {
             if (Build.VERSION.SDK_INT >= 26 && focusRequest != null) {
@@ -631,15 +709,40 @@ public class AirbandAutoMediaService extends MediaBrowserService {
         }
     }
 
+    private void applyVolumeToPlayers() {
+        float liveVol = (!hasAudioFocus || focusTransientLost || playingClip)
+                ? 0.0f
+                : (focusDucked ? 0.18f : 1.0f);
+        setLiveVolume(liveVol);
+        MediaPlayer cp = clipPlayer;
+        if (cp != null) {
+            float clipVol = (!hasAudioFocus || focusTransientLost)
+                    ? 0.0f
+                    : (focusDucked ? 0.18f : 1.0f);
+            try { cp.setVolume(clipVol, clipVol); } catch (Exception ignored) {}
+        }
+    }
+
     private void startLiveStream(final boolean forceReprobe) {
         stopClipPlayback(false);
         MainActivity.stopPhoneAudioFromAuto();
+        int focusRes = requestAudioFocusForStream();
+        if (focusRes == AudioManager.AUDIOFOCUS_REQUEST_FAILED) {
+            autoStreamWanted = false;
+            sAutoStreaming = false;
+            updateSessionDisplay("Audio Busy", "Another audio source is active", false, "scan");
+            notifyChildrenChanged(TAB_RADAR);
+            return;
+        }
         autoStreamWanted = true;
         sAutoStreaming = true;
         playerPrepared = false;
         final int gen = ++streamGeneration;
-
-        requestAudioFocusForStream();
+        if (focusRes == AudioManager.AUDIOFOCUS_REQUEST_DELAYED) {
+            updateSessionDisplay("Waiting for Audio...", "Will resume automatically", false, "scan");
+            notifyChildrenChanged(TAB_RADAR);
+            return;
+        }
         updateSessionDisplay("Connecting Airband...", "Finding Local Wi-Fi / Tailscale...", true, "scan");
         AudioKeepAliveService.updateNotificationState(
                 getApplicationContext(),
@@ -693,7 +796,7 @@ public class AirbandAutoMediaService extends MediaBrowserService {
                         }
                         try {
                             playerPrepared = true;
-                            p.setVolume(1.0f, 1.0f);
+                            applyVolumeToPlayers();
                             p.start();
                             startStatePoller(activeBase);
                             String sub = "Live via " + cachedMode + " • " + (bank1OnlyActive ? "Bank 1 Only" : "Scanning");
@@ -758,6 +861,7 @@ public class AirbandAutoMediaService extends MediaBrowserService {
         sAutoStreaming = false;
         playerPrepared = false;
         streamGeneration++;
+        stopCarTts();
         stopStatePoller();
         releaseLivePlayerOnly();
         abandonAudioFocus();
@@ -1078,9 +1182,11 @@ public class AirbandAutoMediaService extends MediaBrowserService {
             return;
         }
         stopClipPlayback(false);
+        int focusRes = requestAudioFocusForStream();
+        if (focusRes != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) return;
         playingClip = true;
-        setLiveVolume(0.0f);
-        requestAudioFocusForStream();
+        stopCarTts();
+        applyVolumeToPlayers();
         updateSessionDisplay(clip.title, "Replaying Call Clip...", true, "rx");
 
         browseExec.execute(() -> {
@@ -1097,6 +1203,7 @@ public class AirbandAutoMediaService extends MediaBrowserService {
                 mp.setDataSource(clip.playUrl);
                 mp.setOnPreparedListener(p -> {
                     try {
+                        applyVolumeToPlayers();
                         p.start();
                         mainHandler.post(() -> updateSessionDisplay(clip.title, clip.subtitle, true, "rx"));
                     } catch (Exception ignored) {}
@@ -1123,9 +1230,11 @@ public class AirbandAutoMediaService extends MediaBrowserService {
             try { mp.release(); } catch (Exception ignored) {}
         }
         if (restoreLive) {
-            setLiveVolume(1.0f);
+            applyVolumeToPlayers();
             if (autoStreamWanted) {
                 updateSessionDisplay("Airband Radar • Live", "Live via " + cachedMode, true, "scan");
+            } else {
+                abandonAudioFocus();
             }
         }
     }
