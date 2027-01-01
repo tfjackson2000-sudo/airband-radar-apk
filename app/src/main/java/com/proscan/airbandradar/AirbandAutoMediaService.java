@@ -99,6 +99,7 @@ public class AirbandAutoMediaService extends MediaBrowserService {
     private volatile String cachedMode = "LOCAL";
     private volatile long cachedUrlMs = 0L;
     private volatile long lastTailscaleTriggerMs = 0L;
+    private volatile boolean usedTailscaleThisSession = false;
 
     private volatile boolean autoStreamWanted = false;
     private volatile int streamGeneration = 0;
@@ -238,6 +239,9 @@ public class AirbandAutoMediaService extends MediaBrowserService {
         } catch (Exception ignored) {}
         stopLiveStream(false);
         stopClipPlayback(false);
+        if ((usedTailscaleThisSession || "TAILSCALE".equals(cachedMode)) && isVpnActive() && !MainActivity.isActivityActiveStatic()) {
+            sendTailscaleDisconnectBroadcast();
+        }
         try {
             if (tts != null) {
                 tts.stop();
@@ -353,8 +357,21 @@ public class AirbandAutoMediaService extends MediaBrowserService {
 
     private boolean sendTailscaleConnectBroadcast() {
         try {
+            usedTailscaleThisSession = true;
             lastTailscaleTriggerMs = System.currentTimeMillis();
             Intent i = new Intent("com.tailscale.ipn.CONNECT_VPN");
+            i.setComponent(new ComponentName("com.tailscale.ipn", "com.tailscale.ipn.IPNReceiver"));
+            i.setPackage("com.tailscale.ipn");
+            sendBroadcast(i);
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private boolean sendTailscaleDisconnectBroadcast() {
+        try {
+            Intent i = new Intent("com.tailscale.ipn.DISCONNECT_VPN");
             i.setComponent(new ComponentName("com.tailscale.ipn", "com.tailscale.ipn.IPNReceiver"));
             i.setPackage("com.tailscale.ipn");
             sendBroadcast(i);
@@ -415,6 +432,7 @@ public class AirbandAutoMediaService extends MediaBrowserService {
         if (!tsUrl.isEmpty() && isVpnActive() && probeRadar(tsUrl, 2400, null)) {
             cachedBaseUrl = tsUrl;
             cachedMode = "TAILSCALE";
+            usedTailscaleThisSession = true;
             cachedUrlMs = System.currentTimeMillis();
             return tsUrl;
         }

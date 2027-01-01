@@ -100,6 +100,7 @@ public class MainActivity extends Activity {
     private volatile String activeMode = "LOCAL";
     private volatile boolean bgAudioActive = false;
     private volatile boolean waitingForTailscaleReturn = false;
+    private volatile boolean usedTailscaleThisSession = false;
     private volatile boolean isOfflineOverlayVisible = false;
     private volatile int connectAttemptSeq = 0;
     private ConnectivityManager connectivityManager = null;
@@ -112,6 +113,10 @@ public class MainActivity extends Activity {
 
     public static boolean isPhoneLiveAudioActive() {
         return sPhoneLiveAudioActive;
+    }
+
+    public static boolean isActivityActiveStatic() {
+        return sActiveInstance != null;
     }
 
     public static String getActiveBaseUrlStatic(SharedPreferences sp) {
@@ -467,7 +472,20 @@ public class MainActivity extends Activity {
 
     private boolean sendTailscaleConnectBroadcast() {
         try {
+            usedTailscaleThisSession = true;
             Intent i = new Intent("com.tailscale.ipn.CONNECT_VPN");
+            i.setComponent(new ComponentName("com.tailscale.ipn", "com.tailscale.ipn.IPNReceiver"));
+            i.setPackage("com.tailscale.ipn");
+            sendBroadcast(i);
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private boolean sendTailscaleDisconnectBroadcast() {
+        try {
+            Intent i = new Intent("com.tailscale.ipn.DISCONNECT_VPN");
             i.setComponent(new ComponentName("com.tailscale.ipn", "com.tailscale.ipn.IPNReceiver"));
             i.setPackage("com.tailscale.ipn");
             sendBroadcast(i);
@@ -644,6 +662,7 @@ public class MainActivity extends Activity {
     private void loadConnectedUrl(final String url, final String mode) {
         activeUrl = url;
         activeMode = mode;
+        if ("TAILSCALE".equals(mode)) usedTailscaleThisSession = true;
         sLastWorkingBaseUrl = url;
         mainHandler.post(() -> {
             isOfflineOverlayVisible = false;
@@ -1241,6 +1260,9 @@ public class MainActivity extends Activity {
     private void closeAndExitApp() {
         setBgServiceRunning(false);
         AudioKeepAliveService.setStopAudioCallback(null);
+        boolean shouldDisconnectTs = (usedTailscaleThisSession || "TAILSCALE".equals(activeMode))
+                && isVpnActive()
+                && !AirbandAutoMediaService.isAutoStreamingStatic();
         try { executor.shutdownNow(); } catch (Exception ignored) {}
         try { if (tts != null) { tts.stop(); tts.shutdown(); tts = null; } } catch (Exception ignored) {}
         if (webView != null) {
@@ -1250,6 +1272,18 @@ public class MainActivity extends Activity {
                 webView.destroy();
                 webView = null;
             } catch (Exception ignored) {}
+        }
+        if (shouldDisconnectTs) {
+            sendTailscaleDisconnectBroadcast();
+            mainHandler.postDelayed(() -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                    finishAndRemoveTask();
+                } else {
+                    finish();
+                }
+                System.exit(0);
+            }, 350L);
+            return;
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
             finishAndRemoveTask();
