@@ -3,8 +3,10 @@ package com.proscan.airbandradar;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.UiModeManager;
+import android.content.ComponentName;
 import android.content.ContentUris;
 import android.content.ContentValues;
+import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
@@ -16,6 +18,9 @@ import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.media.AudioAttributes;
 import android.media.AudioManager;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -60,6 +65,8 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
@@ -78,20 +85,61 @@ public class MainActivity extends Activity {
     private static final String GITHUB_RELEASES_API = "https://api.github.com/repos/tfjackson2000-sudo/airband-radar-apk/releases/tags/latest-apk";
     private static final String FALLBACK_APK_URL = "https://github.com/tfjackson2000-sudo/airband-radar-apk/releases/download/latest-apk/Airband-Radar.apk";
 
+    private static volatile MainActivity sActiveInstance = null;
+    private static volatile boolean sPhoneLiveAudioActive = false;
+    private static volatile String sLastWorkingBaseUrl = "";
+
     private WebView webView;
     private LinearLayout splashOverlay;
     private TextView splashStatus;
+    private Button splashTailscaleBtn;
     private SharedPreferences prefs;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService executor = Executors.newCachedThreadPool();
     private volatile String activeUrl = "";
     private volatile String activeMode = "LOCAL";
     private volatile boolean bgAudioActive = false;
+    private volatile boolean waitingForTailscaleReturn = false;
+    private volatile boolean isOfflineOverlayVisible = false;
+    private volatile int connectAttemptSeq = 0;
+    private ConnectivityManager connectivityManager = null;
+    private ConnectivityManager.NetworkCallback networkCallback = null;
     private File pendingInstallApkFile = null;
     private TextToSpeech tts = null;
     private volatile boolean ttsReady = false;
     private String lastSpokenText = "";
     private long lastSpokenMs = 0L;
+
+    public static boolean isPhoneLiveAudioActive() {
+        return sPhoneLiveAudioActive;
+    }
+
+    public static String getActiveBaseUrlStatic(SharedPreferences sp) {
+        if (sLastWorkingBaseUrl != null && !sLastWorkingBaseUrl.isEmpty()) {
+            return sLastWorkingBaseUrl;
+        }
+        if (sp != null) {
+            String ts = sp.getString("tailscale_url", DEFAULT_TAILSCALE_URL);
+            if (ts != null && !ts.trim().isEmpty()) return ts.trim();
+            String loc = sp.getString("local_url", DEFAULT_LOCAL_URL);
+            if (loc != null && !loc.trim().isEmpty()) return loc.trim();
+        }
+        return DEFAULT_LOCAL_URL;
+    }
+
+    public static void stopPhoneAudioFromAuto() {
+        final MainActivity inst = sActiveInstance;
+        if (inst == null || !sPhoneLiveAudioActive) return;
+        inst.mainHandler.post(() -> {
+            inst.bgAudioActive = false;
+            sPhoneLiveAudioActive = false;
+            if (inst.webView != null) {
+                try {
+                    inst.webView.evaluateJavascript("try{if(window.__stopAirbandAudioFromNotif)window.__stopAirbandAudioFromNotif();}catch(e){}", null);
+                } catch (Exception ignored) {}
+            }
+        });
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -166,9 +214,11 @@ public class MainActivity extends Activity {
         root.addView(splashOverlay, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
+        sActiveInstance = this;
         setContentView(root);
         applyImmersiveMode();
         initTTS();
+        registerNetworkFailoverCallback();
         connectSmart();
     }
 
@@ -325,18 +375,51 @@ public class MainActivity extends Activity {
         row.addView(exitBtn, elp);
 
         box.addView(row);
+
+        splashTailscaleBtn = new Button(this);
+        splashTailscaleBtn.setText("OPEN TAILSCALE & CONNECT");
+        splashTailscaleBtn.setTextColor(Color.WHITE);
+        splashTailscaleBtn.setBackgroundColor(Color.parseColor("#0284C7"));
+        splashTailscaleBtn.setVisibility(View.GONE);
+        splashTailscaleBtn.setOnClickListener(v -> openTailscaleAppForConnect());
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        tlp.topMargin = (int) (14 * d);
+        box.addView(splashTailscaleBtn, tlp);
+
         return box;
     }
 
     private void hideSplash() {
         mainHandler.post(() -> {
+            isOfflineOverlayVisible = false;
+            waitingForTailscaleReturn = false;
+            if (splashTailscaleBtn != null) splashTailscaleBtn.setVisibility(View.GONE);
             if (splashOverlay != null) splashOverlay.setVisibility(View.GONE);
         });
     }
 
     private void showOfflineRetry(String msg) {
-        if (splashOverlay != null) splashOverlay.setVisibility(View.VISIBLE);
-        if (splashStatus != null) splashStatus.setText(msg + "\nCheck PC radar (:5080) or Tailscale.");
+        showOfflineRetry(msg, !cleanUrl(prefs.getString("tailscale_url", DEFAULT_TAILSCALE_URL)).isEmpty());
+    }
+
+    private void showOfflineRetry(String msg, boolean showTailscaleButton) {
+        mainHandler.post(() -> {
+            isOfflineOverlayVisible = true;
+            if (splashOverlay != null) splashOverlay.setVisibility(View.VISIBLE);
+            if (splashStatus != null) splashStatus.setText(msg);
+            if (splashTailscaleBtn != null) {
+                splashTailscaleBtn.setVisibility(showTailscaleButton ? View.VISIBLE : View.GONE);
+            }
+        });
+    }
+
+    private void setSplashProgress(final String msg) {
+        mainHandler.post(() -> {
+            if (splashOverlay != null) splashOverlay.setVisibility(View.VISIBLE);
+            if (splashStatus != null) splashStatus.setText(msg);
+            if (splashTailscaleBtn != null) splashTailscaleBtn.setVisibility(View.GONE);
+        });
     }
 
     private String cleanUrl(String raw) {
@@ -348,54 +431,224 @@ public class MainActivity extends Activity {
         return s;
     }
 
-    private boolean probeRadarServer(String baseUrl, int timeoutMs) {
-        if (baseUrl == null || baseUrl.isEmpty()) return false;
-        HttpURLConnection c = null;
+    private boolean isVpnActive() {
         try {
-            c = (HttpURLConnection) new URL(baseUrl + "/api/state").openConnection();
-            c.setConnectTimeout(timeoutMs);
-            c.setReadTimeout(timeoutMs);
-            c.setRequestMethod("GET");
-            return c.getResponseCode() == 200;
+            if (Build.VERSION.SDK_INT >= 23) {
+                ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+                if (cm != null) {
+                    for (Network net : cm.getAllNetworks()) {
+                        NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+                        if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        return false;
+    }
+
+    private Network findActiveWifiNetwork() {
+        try {
+            if (Build.VERSION.SDK_INT >= 23) {
+                ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+                if (cm != null) {
+                    for (Network net : cm.getAllNetworks()) {
+                        NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+                        if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                            return net;
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    private boolean sendTailscaleConnectBroadcast() {
+        try {
+            Intent i = new Intent("com.tailscale.ipn.CONNECT_VPN");
+            i.setComponent(new ComponentName("com.tailscale.ipn", "com.tailscale.ipn.IPNReceiver"));
+            i.setPackage("com.tailscale.ipn");
+            sendBroadcast(i);
+            return true;
         } catch (Exception ignored) {
             return false;
-        } finally {
-            if (c != null) c.disconnect();
         }
     }
 
+    private void openTailscaleAppForConnect() {
+        waitingForTailscaleReturn = true;
+        sendTailscaleConnectBroadcast();
+        try {
+            Intent launch = getPackageManager().getLaunchIntentForPackage("com.tailscale.ipn");
+            if (launch != null) {
+                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(launch);
+                Toast.makeText(this, "Turn Tailscale ON, then switch back to Airband Radar", Toast.LENGTH_LONG).show();
+                return;
+            }
+        } catch (Exception ignored) {}
+        Toast.makeText(this, "Tailscale app not found — please install or enable Tailscale", Toast.LENGTH_LONG).show();
+    }
+
+    private boolean probeRadarServer(String baseUrl, int timeoutMs, Network boundNetwork) {
+        if (baseUrl == null || baseUrl.isEmpty()) return false;
+        HttpURLConnection c = null;
+        try {
+            URL u = new URL(baseUrl + "/api/state");
+            c = (boundNetwork != null && Build.VERSION.SDK_INT >= 21)
+                    ? (HttpURLConnection) boundNetwork.openConnection(u)
+                    : (HttpURLConnection) u.openConnection();
+            c.setConnectTimeout(timeoutMs);
+            c.setReadTimeout(timeoutMs);
+            c.setUseCaches(false);
+            c.setRequestMethod("GET");
+            if (c.getResponseCode() == 200) return true;
+        } catch (Exception ignored) {
+        } finally {
+            if (c != null) c.disconnect();
+        }
+        Socket sock = null;
+        try {
+            URL u = new URL(baseUrl);
+            String host = u.getHost();
+            int port = u.getPort() != -1 ? u.getPort() : (u.getProtocol().equalsIgnoreCase("https") ? 443 : 80);
+            sock = (boundNetwork != null && Build.VERSION.SDK_INT >= 21)
+                    ? boundNetwork.getSocketFactory().createSocket()
+                    : new Socket();
+            sock.connect(new InetSocketAddress(host, port), timeoutMs);
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        } finally {
+            if (sock != null) {
+                try { sock.close(); } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    private void registerNetworkFailoverCallback() {
+        try {
+            connectivityManager = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (connectivityManager != null && Build.VERSION.SDK_INT >= 24) {
+                networkCallback = new ConnectivityManager.NetworkCallback() {
+                    @Override
+                    public void onAvailable(Network network) {
+                        handleNetworkTransition();
+                    }
+
+                    @Override
+                    public void onLost(Network network) {
+                        handleNetworkTransition();
+                    }
+                };
+                connectivityManager.registerDefaultNetworkCallback(networkCallback);
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void handleNetworkTransition() {
+        mainHandler.removeCallbacks(networkTransitionTask);
+        mainHandler.postDelayed(networkTransitionTask, 1100L);
+    }
+
+    private final Runnable networkTransitionTask = () -> {
+        if (isFinishing() || isDestroyed()) return;
+        if (isOfflineOverlayVisible) {
+            connectSmart();
+            return;
+        }
+        final String cur = activeUrl;
+        if (cur == null || cur.isEmpty()) return;
+        executor.execute(() -> {
+            // Check if current URL is still reachable; if not (e.g. left home Wi-Fi onto 4G/5G), fail over automatically!
+            if (probeRadarServer(cur, 1800, null)) {
+                mainHandler.post(() -> {
+                    if (webView != null) {
+                        try {
+                            webView.evaluateJavascript("try{if(window.__onNetworkReconnected)window.__onNetworkReconnected();}catch(e){}", null);
+                        } catch (Exception ignored) {}
+                    }
+                });
+            } else {
+                mainHandler.post(this::connectSmart);
+            }
+        });
+    };
+
     private void connectSmart() {
+        final int myAttempt = ++connectAttemptSeq;
         final String localUrl = cleanUrl(prefs.getString("local_url", DEFAULT_LOCAL_URL));
         final String tsUrl = cleanUrl(prefs.getString("tailscale_url", DEFAULT_TAILSCALE_URL));
-        mainHandler.post(() -> {
-            if (splashOverlay != null) splashOverlay.setVisibility(View.VISIBLE);
-            if (splashStatus != null) splashStatus.setText("Connecting to Home Wi-Fi / Tailscale...");
-        });
+        setSplashProgress("Checking Local Wi-Fi / Tailscale...");
 
         executor.execute(() -> {
-            String picked = "";
-            String mode = "LOCAL";
-            if (probeRadarServer(localUrl, 1300)) {
-                picked = localUrl;
-                mode = "LOCAL";
-            } else if (probeRadarServer(tsUrl, 2600)) {
-                picked = tsUrl;
-                mode = "TAILSCALE";
-            } else if (!localUrl.isEmpty()) {
-                picked = localUrl;
-                mode = "LOCAL";
-            } else {
-                picked = tsUrl;
-                mode = "TAILSCALE";
+            if (myAttempt != connectAttemptSeq) return;
+            Network wifiNet = findActiveWifiNetwork();
+
+            // 1. Only probe Local LAN IP when actually on Wi-Fi (saves ~1.5s on 4G/5G mobile data!)
+            if (wifiNet != null && !localUrl.isEmpty()) {
+                setSplashProgress("Checking Home Wi-Fi (" + localUrl + ")...");
+                if (probeRadarServer(localUrl, 1500, wifiNet)) {
+                    if (myAttempt != connectAttemptSeq) return;
+                    loadConnectedUrl(localUrl, "LOCAL");
+                    return;
+                }
             }
-            activeUrl = picked;
-            activeMode = mode;
-            final String finalUrl = picked;
-            final String finalMode = mode;
-            mainHandler.post(() -> {
-                if (splashStatus != null) splashStatus.setText("Loading (" + finalMode + "): " + finalUrl);
-                webView.loadUrl(finalUrl);
-            });
+
+            // 2. Local failed or on mobile data -> try Tailscale (auto-starting VPN if currently OFF!)
+            if (!tsUrl.isEmpty()) {
+                if (isVpnActive()) {
+                    setSplashProgress("Connecting via Tailscale (" + tsUrl + ")...");
+                    if (probeRadarServer(tsUrl, 2600, null)) {
+                        if (myAttempt != connectAttemptSeq) return;
+                        loadConnectedUrl(tsUrl, "TAILSCALE");
+                        return;
+                    }
+                } else {
+                    setSplashProgress("Away from home — starting Tailscale VPN...");
+                    sendTailscaleConnectBroadcast();
+                    long deadline = System.currentTimeMillis() + 7500L;
+                    while (System.currentTimeMillis() < deadline) {
+                        if (myAttempt != connectAttemptSeq) return;
+                        try { Thread.sleep(750L); } catch (InterruptedException ignored) { break; }
+                        if (isVpnActive()) {
+                            setSplashProgress("Tailscale active — connecting to radar...");
+                            if (probeRadarServer(tsUrl, 2400, null)) {
+                                if (myAttempt != connectAttemptSeq) return;
+                                loadConnectedUrl(tsUrl, "TAILSCALE");
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (myAttempt != connectAttemptSeq) return;
+            boolean vpnNow = isVpnActive();
+            if (!tsUrl.isEmpty() && !vpnNow) {
+                showOfflineRetry(
+                        "Tailscale VPN is OFF.\nTap 'OPEN TAILSCALE & CONNECT' below — Airband Radar will connect automatically when you switch back.",
+                        true
+                );
+            } else {
+                showOfflineRetry(
+                        "Could not reach Airband Radar on Local Wi-Fi or Tailscale.\nCheck PC radar (:5080) or Tailscale.",
+                        !tsUrl.isEmpty()
+                );
+            }
+        });
+    }
+
+    private void loadConnectedUrl(final String url, final String mode) {
+        activeUrl = url;
+        activeMode = mode;
+        sLastWorkingBaseUrl = url;
+        mainHandler.post(() -> {
+            isOfflineOverlayVisible = false;
+            if (splashStatus != null) splashStatus.setText("Loading (" + mode + "): " + url);
+            if (webView != null) webView.loadUrl(url);
         });
     }
 
@@ -971,15 +1224,18 @@ public class MainActivity extends Activity {
 
     private void setBgServiceRunning(final boolean enable) {
         bgAudioActive = enable;
-        try {
-            Intent svc = new Intent(this, AudioKeepAliveService.class);
-            if (enable) {
-                if (Build.VERSION.SDK_INT >= 26) startForegroundService(svc);
-                else startService(svc);
-            } else {
-                stopService(svc);
-            }
-        } catch (Exception ignored) {}
+        sPhoneLiveAudioActive = enable;
+        if (enable) {
+            AirbandAutoMediaService.stopAutoStreamIfPhoneActive();
+            AudioKeepAliveService.updateNotificationState(
+                    this,
+                    "Airband Radar • Live Audio (" + activeMode + ")",
+                    "Live scanner audio & TTS active in background",
+                    true
+            );
+        } else if (!AirbandAutoMediaService.isAutoStreamingStatic()) {
+            AudioKeepAliveService.stopServiceSafely(this);
+        }
     }
 
     private void closeAndExitApp() {
@@ -1125,11 +1381,24 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         applyImmersiveMode();
+        if (waitingForTailscaleReturn || (isOfflineOverlayVisible && isVpnActive())) {
+            waitingForTailscaleReturn = false;
+            connectSmart();
+        }
         if (webView != null) webView.onResume();
     }
 
     @Override
     protected void onDestroy() {
+        if (sActiveInstance == this) sActiveInstance = null;
+        sPhoneLiveAudioActive = false;
+        mainHandler.removeCallbacks(networkTransitionTask);
+        try {
+            if (connectivityManager != null && networkCallback != null && Build.VERSION.SDK_INT >= 24) {
+                connectivityManager.unregisterNetworkCallback(networkCallback);
+                networkCallback = null;
+            }
+        } catch (Exception ignored) {}
         setBgServiceRunning(false);
         AudioKeepAliveService.setStopAudioCallback(null);
         try { executor.shutdownNow(); } catch (Exception ignored) {}
@@ -1242,6 +1511,16 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public boolean isTvDevice() {
             return isTelevisionDevice();
+        }
+
+        @JavascriptInterface
+        public boolean isVpnActive() {
+            return MainActivity.this.isVpnActive();
+        }
+
+        @JavascriptInterface
+        public void connectTailscale() {
+            mainHandler.post(MainActivity.this::openTailscaleAppForConnect);
         }
     }
 }

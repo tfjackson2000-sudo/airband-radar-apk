@@ -5,6 +5,7 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.net.wifi.WifiManager;
@@ -15,21 +16,51 @@ import android.os.PowerManager;
 public class AudioKeepAliveService extends Service {
 
     public static final String ACT_STOP_AUDIO = "com.proscan.airbandradar.ACT_STOP_AUDIO";
+    public static final String EXTRA_TITLE = "notif_title";
+    public static final String EXTRA_SUBTITLE = "notif_subtitle";
     private static final String CHANNEL_ID = "airband_radar_audio_channel";
     private static final int NOTIF_ID = 2001;
 
     private static volatile Runnable sStopAudioCallback = null;
+    private static volatile Runnable sAutoStopCallback = null;
+    private static volatile boolean sRunning = false;
 
     private PowerManager.WakeLock cpuWakeLock;
     private WifiManager.WifiLock wifiLock;
+    private String currentTitle = "Airband Radar • Live Audio";
+    private String currentSubtitle = "Live scanner audio & TTS active in background";
 
     public static void setStopAudioCallback(Runnable cb) {
         sStopAudioCallback = cb;
     }
 
+    public static void setAutoStopCallback(Runnable cb) {
+        sAutoStopCallback = cb;
+    }
+
+    public static void updateNotificationState(Context ctx, String title, String subtitle, boolean startIfNeeded) {
+        if (ctx == null) return;
+        if (!startIfNeeded && !sRunning) return;
+        try {
+            Intent svc = new Intent(ctx, AudioKeepAliveService.class);
+            if (title != null && !title.trim().isEmpty()) svc.putExtra(EXTRA_TITLE, title.trim());
+            if (subtitle != null && !subtitle.trim().isEmpty()) svc.putExtra(EXTRA_SUBTITLE, subtitle.trim());
+            if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(svc);
+            else ctx.startService(svc);
+        } catch (Exception ignored) {}
+    }
+
+    public static void stopServiceSafely(Context ctx) {
+        if (ctx == null) return;
+        try {
+            ctx.stopService(new Intent(ctx, AudioKeepAliveService.class));
+        } catch (Exception ignored) {}
+    }
+
     @Override
     public void onCreate() {
         super.onCreate();
+        sRunning = true;
         acquireLocks();
     }
 
@@ -41,8 +72,19 @@ public class AudioKeepAliveService extends Service {
             if (cb != null) {
                 try { cb.run(); } catch (Exception ignored) {}
             }
+            Runnable acb = sAutoStopCallback;
+            if (acb != null) {
+                try { acb.run(); } catch (Exception ignored) {}
+            }
             stopSelf();
             return START_NOT_STICKY;
+        }
+
+        if (intent != null) {
+            String t = intent.getStringExtra(EXTRA_TITLE);
+            String s = intent.getStringExtra(EXTRA_SUBTITLE);
+            if (t != null && !t.trim().isEmpty()) currentTitle = t.trim();
+            if (s != null && !s.trim().isEmpty()) currentSubtitle = s.trim();
         }
 
         Notification notif = buildNotification();
@@ -72,8 +114,8 @@ public class AudioKeepAliveService extends Service {
                 ? new Notification.Builder(this, CHANNEL_ID)
                 : new Notification.Builder(this);
 
-        builder.setContentTitle("Airband Radar • Live Audio")
-                .setContentText("Live scanner audio & TTS active in background")
+        builder.setContentTitle(currentTitle)
+                .setContentText(currentSubtitle)
                 .setSmallIcon(android.R.drawable.ic_lock_silent_mode_off)
                 .setContentIntent(openPi)
                 .setVisibility(Notification.VISIBILITY_PUBLIC)
@@ -117,7 +159,7 @@ public class AudioKeepAliveService extends Service {
             NotificationChannel ch = new NotificationChannel(
                     CHANNEL_ID, "Airband Radar Background Audio", NotificationManager.IMPORTANCE_LOW
             );
-            ch.setDescription("Keeps live airband audio and TTS running when minimised or screen is off");
+            ch.setDescription("Keeps live airband audio and TTS running when minimised, on Android Auto, or screen is off");
             ch.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
             NotificationManager nm = getSystemService(NotificationManager.class);
             if (nm != null) nm.createNotificationChannel(ch);
@@ -126,6 +168,7 @@ public class AudioKeepAliveService extends Service {
 
     @Override
     public void onDestroy() {
+        sRunning = false;
         try { if (cpuWakeLock != null && cpuWakeLock.isHeld()) cpuWakeLock.release(); } catch (Exception ignored) {}
         try { if (wifiLock != null && wifiLock.isHeld()) wifiLock.release(); } catch (Exception ignored) {}
         stopForeground(true);

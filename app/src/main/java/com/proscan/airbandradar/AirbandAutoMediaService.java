@@ -1,0 +1,1350 @@
+package com.proscan.airbandradar;
+
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.RectF;
+import android.graphics.Typeface;
+import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
+import android.media.AudioManager;
+import android.media.MediaDescription;
+import android.media.MediaMetadata;
+import android.media.MediaPlayer;
+import android.media.browse.MediaBrowser;
+import android.media.session.MediaSession;
+import android.media.session.PlaybackState;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.service.media.MediaBrowserService;
+import android.speech.tts.TextToSpeech;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * Native Android Auto MediaBrowserService for Airband Flight Radar.
+ * Zero external dependencies (pure Android SDK).
+ *
+ * Features:
+ *   - Automatic Tailscale VPN connect broadcast & seamless Wi-Fi <-> 4G/5G failover
+ *   - Direct native MediaPlayer live streaming (/api/live-audio, 16 kbps MP3) with AudioFocus,
+ *     SatNav ducking, prepare/stall watchdog, and automatic reconnect
+ *   - Live aircraft/callsign/route metadata + dynamic 512x512 radar card artwork
+ *   - One-tap Bank 1 Only / Restore Banks, Car TTS toggle, Live Call replay, & Nearby Aircraft list
+ */
+public class AirbandAutoMediaService extends MediaBrowserService {
+
+    private static final String DEFAULT_LOCAL_URL = "http://192.168.1.31:5080";
+    private static final String DEFAULT_TAILSCALE_URL = "http://100.85.223.120:5080";
+
+    private static final String ROOT_ID = "__AIRBAND_AUTO_ROOT__";
+    private static final String TAB_RADAR = "__TAB_RADAR__";
+    private static final String TAB_CALLS = "__TAB_CALLS__";
+    private static final String TAB_AIRCRAFT = "__TAB_AIRCRAFT__";
+
+    private static final String CUSTOM_BANK1 = "com.proscan.airbandradar.auto.BANK1";
+    private static final String CUSTOM_TTS = "com.proscan.airbandradar.auto.TTS";
+    private static final String CUSTOM_RECONNECT = "com.proscan.airbandradar.auto.RECONNECT";
+
+    private static final String CONTENT_STYLE_SUPPORTED = "android.media.browse.CONTENT_STYLE_SUPPORTED";
+    private static final String CONTENT_STYLE_BROWSABLE_HINT = "android.media.browse.CONTENT_STYLE_BROWSABLE_HINT";
+    private static final String CONTENT_STYLE_PLAYABLE_HINT = "android.media.browse.CONTENT_STYLE_PLAYABLE_HINT";
+    private static final int CONTENT_STYLE_LIST = 1;
+    private static final int CONTENT_STYLE_GRID = 2;
+
+    private static volatile AirbandAutoMediaService sInstance = null;
+    private static volatile boolean sAutoStreaming = false;
+
+    private MediaSession session;
+    private SharedPreferences prefs;
+    private AudioManager audioManager;
+    private AudioFocusRequest focusRequest = null;
+    private ConnectivityManager connectivityManager = null;
+    private ConnectivityManager.NetworkCallback networkCallback = null;
+
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final ExecutorService cmdExec = Executors.newSingleThreadExecutor();
+    private final ExecutorService browseExec = Executors.newSingleThreadExecutor();
+    private final ScheduledExecutorService pollExec = Executors.newSingleThreadScheduledExecutor();
+
+    private volatile String cachedBaseUrl = "";
+    private volatile String cachedMode = "LOCAL";
+    private volatile long cachedUrlMs = 0L;
+    private volatile long lastTailscaleTriggerMs = 0L;
+
+    private volatile boolean autoStreamWanted = false;
+    private volatile int streamGeneration = 0;
+    private volatile boolean playerPrepared = false;
+    private MediaPlayer livePlayer = null;
+    private MediaPlayer clipPlayer = null;
+    private volatile boolean playingClip = false;
+    private ScheduledFuture<?> statePollFuture = null;
+
+    private TextToSpeech tts = null;
+    private volatile boolean ttsReady = false;
+    private volatile String lastSpokenCallId = "";
+
+    private String lastTitle = "Airband Radar";
+    private String lastSubtitle = "Swansea Bank 1 • Tap Play to stream";
+    private String lastMode = "scan";
+    private boolean lastPlaying = false;
+    private String lastArtKey = "";
+    private Bitmap cachedArt = null;
+
+    private volatile boolean bank1OnlyActive = false;
+    private volatile String bankStatusText = "Bank 1 Only";
+    private volatile int trackedAircraftCount = 0;
+
+    private static final class CallClip {
+        final String id;
+        final String title;
+        final String subtitle;
+        final String playUrl;
+        CallClip(String id, String title, String subtitle, String playUrl) {
+            this.id = id;
+            this.title = title;
+            this.subtitle = subtitle;
+            this.playUrl = playUrl;
+        }
+    }
+
+    private final List<CallClip> cachedCalls = new ArrayList<>();
+
+    public static boolean isAutoStreamingStatic() {
+        return sAutoStreaming;
+    }
+
+    public static void stopAutoStreamIfPhoneActive() {
+        final AirbandAutoMediaService inst = sInstance;
+        if (inst == null || !inst.autoStreamWanted) return;
+        inst.mainHandler.post(() -> inst.stopLiveStream(false));
+    }
+
+    private final AudioManager.OnAudioFocusChangeListener focusListener = change -> {
+        if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
+            setLiveVolume(0.20f);
+        } else if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+            setLiveVolume(0.0f);
+        } else if (change == AudioManager.AUDIOFOCUS_GAIN) {
+            setLiveVolume(1.0f);
+            if (autoStreamWanted && livePlayer == null && !playingClip) {
+                startLiveStream(false);
+            }
+        } else if (change == AudioManager.AUDIOFOCUS_LOSS) {
+            stopLiveStream(true);
+        }
+    };
+
+    private final Runnable prepareWatchdogTask = () -> {
+        if (autoStreamWanted && !playerPrepared && !playingClip) {
+            scheduleStreamReconnect(streamGeneration, 1200L);
+        }
+    };
+
+    private final Runnable networkChangeTask = () -> {
+        cachedUrlMs = 0L;
+        cmdExec.execute(() -> {
+            String base = resolveRadarBaseUrl(true, true);
+            if (autoStreamWanted && !playingClip) {
+                if (!base.isEmpty()) {
+                    mainHandler.post(() -> startLiveStream(false));
+                } else {
+                    mainHandler.post(() -> updateSessionDisplay(
+                            isVpnActive() ? "Radar Server Offline" : "Connecting Tailscale...",
+                            isVpnActive() ? "Check PC server (:5080)" : "Starting Tailscale VPN tunnel",
+                            false,
+                            "vpn"
+                    ));
+                }
+            } else {
+                mainHandler.post(() -> notifyChildrenChanged(TAB_RADAR));
+            }
+        });
+    };
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        sInstance = this;
+        prefs = getSharedPreferences("airband_radar_prefs", MODE_PRIVATE);
+        audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+
+        session = new MediaSession(this, "AirbandRadarAutoSession");
+        session.setFlags(MediaSession.FLAG_HANDLES_MEDIA_BUTTONS | MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS);
+        session.setCallback(new AutoSessionCallback());
+        session.setActive(true);
+        setSessionToken(session.getSessionToken());
+
+        AudioKeepAliveService.setAutoStopCallback(() -> mainHandler.post(() -> stopLiveStream(true)));
+
+        initTts();
+        registerNetworkCallback();
+        updateSessionDisplay("Swansea Airband Radar", "Tap Play for Live Bank 1 Audio", false, "scan");
+
+        // Proactively warm Local / Tailscale VPN connection as soon as Android Auto binds!
+        cmdExec.execute(() -> {
+            String base = resolveRadarBaseUrl(false, true);
+            if (!base.isEmpty()) {
+                pollStateOnce(base);
+                mainHandler.post(() -> {
+                    notifyChildrenChanged(TAB_RADAR);
+                    notifyChildrenChanged(TAB_CALLS);
+                    notifyChildrenChanged(TAB_AIRCRAFT);
+                });
+            }
+        });
+    }
+
+    @Override
+    public void onDestroy() {
+        sInstance = null;
+        sAutoStreaming = false;
+        AudioKeepAliveService.setAutoStopCallback(null);
+        mainHandler.removeCallbacks(prepareWatchdogTask);
+        mainHandler.removeCallbacks(networkChangeTask);
+        try {
+            if (connectivityManager != null && networkCallback != null && Build.VERSION.SDK_INT >= 24) {
+                connectivityManager.unregisterNetworkCallback(networkCallback);
+                networkCallback = null;
+            }
+        } catch (Exception ignored) {}
+        stopLiveStream(false);
+        stopClipPlayback(false);
+        try {
+            if (tts != null) {
+                tts.stop();
+                tts.shutdown();
+                tts = null;
+            }
+        } catch (Exception ignored) {}
+        try {
+            if (session != null) {
+                session.setActive(false);
+                session.release();
+                session = null;
+            }
+        } catch (Exception ignored) {}
+        try { cmdExec.shutdownNow(); } catch (Exception ignored) {}
+        try { browseExec.shutdownNow(); } catch (Exception ignored) {}
+        try { pollExec.shutdownNow(); } catch (Exception ignored) {}
+        super.onDestroy();
+    }
+
+    private void registerNetworkCallback() {
+        try {
+            connectivityManager = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (connectivityManager != null && Build.VERSION.SDK_INT >= 24) {
+                networkCallback = new ConnectivityManager.NetworkCallback() {
+                    @Override
+                    public void onAvailable(Network network) {
+                        mainHandler.removeCallbacks(networkChangeTask);
+                        mainHandler.postDelayed(networkChangeTask, 1200L);
+                    }
+
+                    @Override
+                    public void onLost(Network network) {
+                        mainHandler.removeCallbacks(networkChangeTask);
+                        mainHandler.postDelayed(networkChangeTask, 1400L);
+                    }
+                };
+                connectivityManager.registerDefaultNetworkCallback(networkCallback);
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void initTts() {
+        try {
+            tts = new TextToSpeech(getApplicationContext(), status -> {
+                if (status == TextToSpeech.SUCCESS && tts != null) {
+                    try { tts.setLanguage(Locale.UK); } catch (Exception ignored) {}
+                    try { tts.setSpeechRate(1.05f); } catch (Exception ignored) {}
+                    if (Build.VERSION.SDK_INT >= 21) {
+                        try {
+                            tts.setAudioAttributes(new AudioAttributes.Builder()
+                                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                    .build());
+                        } catch (Exception ignored) {}
+                    }
+                    ttsReady = true;
+                }
+            });
+        } catch (Exception ignored) {}
+    }
+
+    private void speakCarTts(final String text) {
+        if (!prefs.getBoolean("tts_enabled", false)) return;
+        if (tts == null || !ttsReady || text == null || text.trim().isEmpty()) return;
+        try {
+            int pct = Math.max(10, Math.min(100, prefs.getInt("tts_volume_pct", 55)));
+            if (Build.VERSION.SDK_INT >= 21) {
+                Bundle b = new Bundle();
+                b.putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, pct / 100.0f);
+                tts.speak(text.trim(), TextToSpeech.QUEUE_FLUSH, b, "auto_tts_" + System.currentTimeMillis());
+            } else {
+                tts.speak(text.trim(), TextToSpeech.QUEUE_FLUSH, null);
+            }
+        } catch (Exception ignored) {}
+    }
+
+    // ==================== TAILSCALE AUTO-CONNECT & SERVER RESOLUTION ====================
+
+    private boolean isVpnActive() {
+        try {
+            if (Build.VERSION.SDK_INT >= 23) {
+                ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+                if (cm != null) {
+                    for (Network net : cm.getAllNetworks()) {
+                        NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+                        if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        return false;
+    }
+
+    private Network findActiveWifiNetwork() {
+        try {
+            if (Build.VERSION.SDK_INT >= 23) {
+                ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+                if (cm != null) {
+                    for (Network net : cm.getAllNetworks()) {
+                        NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+                        if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                            return net;
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    private boolean sendTailscaleConnectBroadcast() {
+        try {
+            lastTailscaleTriggerMs = System.currentTimeMillis();
+            Intent i = new Intent("com.tailscale.ipn.CONNECT_VPN");
+            i.setComponent(new ComponentName("com.tailscale.ipn", "com.tailscale.ipn.IPNReceiver"));
+            i.setPackage("com.tailscale.ipn");
+            sendBroadcast(i);
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private String cleanUrl(String raw) {
+        if (raw == null) return "";
+        String s = raw.trim().replaceAll("/+$", "");
+        if (!s.isEmpty() && !s.startsWith("http://") && !s.startsWith("https://")) {
+            s = "http://" + s;
+        }
+        return s;
+    }
+
+    private boolean probeRadar(String base, int timeoutMs, Network boundNet) {
+        if (base == null || base.isEmpty()) return false;
+        HttpURLConnection c = null;
+        try {
+            URL u = new URL(base + "/api/state");
+            c = (boundNet != null && Build.VERSION.SDK_INT >= 21)
+                    ? (HttpURLConnection) boundNet.openConnection(u)
+                    : (HttpURLConnection) u.openConnection();
+            c.setConnectTimeout(timeoutMs);
+            c.setReadTimeout(timeoutMs);
+            c.setUseCaches(false);
+            c.setRequestMethod("GET");
+            return c.getResponseCode() == 200;
+        } catch (Exception ignored) {
+            return false;
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
+    private String resolveRadarBaseUrl(boolean forceReprobe, boolean allowAutoTailscale) {
+        long now = System.currentTimeMillis();
+        if (!forceReprobe && !cachedBaseUrl.isEmpty() && (now - cachedUrlMs) < 90_000L) {
+            return cachedBaseUrl;
+        }
+
+        String localUrl = cleanUrl(prefs.getString("local_url", DEFAULT_LOCAL_URL));
+        String tsUrl = cleanUrl(prefs.getString("tailscale_url", DEFAULT_TAILSCALE_URL));
+        Network wifiNet = findActiveWifiNetwork();
+
+        // 1. Only probe Local LAN IP when on Wi-Fi (instant skip on 4G/5G in the car!)
+        if (wifiNet != null && !localUrl.isEmpty() && probeRadar(localUrl, 1500, wifiNet)) {
+            cachedBaseUrl = localUrl;
+            cachedMode = "LOCAL";
+            cachedUrlMs = System.currentTimeMillis();
+            return localUrl;
+        }
+
+        // 2. If Tailscale VPN is already active, test Tailscale URL
+        if (!tsUrl.isEmpty() && isVpnActive() && probeRadar(tsUrl, 2400, null)) {
+            cachedBaseUrl = tsUrl;
+            cachedMode = "TAILSCALE";
+            cachedUrlMs = System.currentTimeMillis();
+            return tsUrl;
+        }
+
+        // 3. Auto-trigger Tailscale VPN in background (essential for Android Auto!)
+        if (allowAutoTailscale && !tsUrl.isEmpty()) {
+            boolean vpnAlready = isVpnActive();
+            if (!vpnAlready || (System.currentTimeMillis() - lastTailscaleTriggerMs) > 12_000L) {
+                sendTailscaleConnectBroadcast();
+                mainHandler.post(() -> updateSessionDisplay(
+                        "Connecting Tailscale...",
+                        "Starting VPN tunnel to Airband Radar",
+                        lastPlaying,
+                        "vpn"
+                ));
+                for (int i = 0; i < 12; i++) {
+                    try { Thread.sleep(750L); } catch (InterruptedException ignored) { break; }
+                    if (isVpnActive() && probeRadar(tsUrl, 2000, null)) {
+                        cachedBaseUrl = tsUrl;
+                        cachedMode = "TAILSCALE";
+                        cachedUrlMs = System.currentTimeMillis();
+                        mainHandler.post(() -> notifyChildrenChanged(TAB_RADAR));
+                        return tsUrl;
+                    }
+                }
+            }
+        }
+
+        // 4. Final fallback if local IP works without Wi-Fi transport flag (e.g. Ethernet/bridge)
+        if (!localUrl.isEmpty() && probeRadar(localUrl, 1400, null)) {
+            cachedBaseUrl = localUrl;
+            cachedMode = "LOCAL";
+            cachedUrlMs = System.currentTimeMillis();
+            return localUrl;
+        }
+
+        return "";
+    }
+
+    // ==================== ANDROID AUTO BROWSE TREE ====================
+
+    @Override
+    public BrowserRoot onGetRoot(String clientPackageName, int clientUid, Bundle rootHints) {
+        Bundle extras = new Bundle();
+        extras.putBoolean(CONTENT_STYLE_SUPPORTED, true);
+        extras.putInt(CONTENT_STYLE_BROWSABLE_HINT, CONTENT_STYLE_LIST);
+        extras.putInt(CONTENT_STYLE_PLAYABLE_HINT, CONTENT_STYLE_LIST);
+        return new BrowserRoot(ROOT_ID, extras);
+    }
+
+    private Uri resIconUri(int resId) {
+        return Uri.parse("android.resource://" + getPackageName() + "/" + resId);
+    }
+
+    private MediaBrowser.MediaItem makeBrowsable(String id, String title, String subtitle, int iconRes, int playableStyle) {
+        Bundle extras = new Bundle();
+        extras.putInt(CONTENT_STYLE_PLAYABLE_HINT, playableStyle);
+        extras.putInt(CONTENT_STYLE_BROWSABLE_HINT, CONTENT_STYLE_LIST);
+        MediaDescription desc = new MediaDescription.Builder()
+                .setMediaId(id)
+                .setTitle(title)
+                .setSubtitle(subtitle)
+                .setIconUri(resIconUri(iconRes))
+                .setExtras(extras)
+                .build();
+        return new MediaBrowser.MediaItem(desc, MediaBrowser.MediaItem.FLAG_BROWSABLE);
+    }
+
+    private MediaBrowser.MediaItem makePlayable(String id, String title, String subtitle, int iconRes) {
+        MediaDescription desc = new MediaDescription.Builder()
+                .setMediaId(id)
+                .setTitle(title)
+                .setSubtitle(subtitle)
+                .setIconUri(resIconUri(iconRes))
+                .build();
+        return new MediaBrowser.MediaItem(desc, MediaBrowser.MediaItem.FLAG_PLAYABLE);
+    }
+
+    @Override
+    public void onLoadChildren(final String parentId, final Result<List<MediaBrowser.MediaItem>> result) {
+        if (ROOT_ID.equals(parentId)) {
+            List<MediaBrowser.MediaItem> tabs = new ArrayList<>();
+            tabs.add(makeBrowsable(TAB_RADAR, "Radar", "Live Stream & Bank 1", R.drawable.ic_auto_radar, CONTENT_STYLE_GRID));
+            tabs.add(makeBrowsable(TAB_CALLS, "Live Calls", "Recent Bank 1 Transmissions", R.drawable.ic_auto_calls, CONTENT_STYLE_LIST));
+            tabs.add(makeBrowsable(TAB_AIRCRAFT, "Aircraft", "Planes Tracked Nearby", R.drawable.ic_auto_plane, CONTENT_STYLE_LIST));
+            result.sendResult(tabs);
+            return;
+        }
+
+        if (TAB_RADAR.equals(parentId)) {
+            List<MediaBrowser.MediaItem> items = new ArrayList<>();
+            boolean ttsOn = prefs.getBoolean("tts_enabled", false);
+            boolean vpnOn = isVpnActive();
+
+            items.add(makePlayable(
+                    "act:toggle_audio",
+                    autoStreamWanted ? "Audio: ON" : "Audio: OFF",
+                    autoStreamWanted ? ("Live " + cachedMode + " • Tap to stop") : "Tap to stream Airband live",
+                    R.drawable.ic_auto_audio
+            ));
+            items.add(makePlayable(
+                    "act:toggle_bank1",
+                    bank1OnlyActive ? "Restore Banks" : "Bank 1 Only",
+                    bankStatusText,
+                    R.drawable.ic_auto_bank1
+            ));
+            items.add(makePlayable(
+                    "act:toggle_tts",
+                    ttsOn ? "Voice TTS: ON" : "Voice TTS: OFF",
+                    "Read out channel & flight",
+                    R.drawable.ic_auto_tts
+            ));
+            items.add(makePlayable(
+                    "act:connect_vpn",
+                    vpnOn ? "VPN: ON" : "Connect VPN",
+                    vpnOn ? "Tailscale active • Refresh" : "Start Tailscale VPN",
+                    R.drawable.ic_auto_vpn
+            ));
+            items.add(makePlayable(
+                    "act:reconnect",
+                    "Reconnect",
+                    "Restart stream & Tailscale",
+                    R.drawable.ic_auto_reconnect
+            ));
+            result.sendResult(items);
+            return;
+        }
+
+        if (TAB_CALLS.equals(parentId)) {
+            result.detach();
+            browseExec.execute(() -> {
+                List<MediaBrowser.MediaItem> items = fetchRecentCallsItems();
+                mainHandler.post(() -> {
+                    try { result.sendResult(items); } catch (Exception ignored) {}
+                });
+            });
+            return;
+        }
+
+        if (TAB_AIRCRAFT.equals(parentId)) {
+            result.detach();
+            browseExec.execute(() -> {
+                List<MediaBrowser.MediaItem> items = fetchNearbyAircraftItems();
+                mainHandler.post(() -> {
+                    try { result.sendResult(items); } catch (Exception ignored) {}
+                });
+            });
+            return;
+        }
+
+        result.sendResult(new ArrayList<>());
+    }
+
+    // ==================== LIVE STREAMING ENGINE (MEDIAPLAYER + AUDIO FOCUS) ====================
+
+    private boolean requestAudioFocusForStream() {
+        if (audioManager == null) return true;
+        try {
+            if (Build.VERSION.SDK_INT >= 26) {
+                AudioAttributes attrs = new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build();
+                focusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                        .setAudioAttributes(attrs)
+                        .setWillPauseWhenDucked(false)
+                        .setOnAudioFocusChangeListener(focusListener)
+                        .build();
+                int res = audioManager.requestAudioFocus(focusRequest);
+                return res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED || res == AudioManager.AUDIOFOCUS_REQUEST_DELAYED;
+            } else {
+                int res = audioManager.requestAudioFocus(focusListener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN);
+                return res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+            }
+        } catch (Exception ignored) {
+            return true;
+        }
+    }
+
+    private void abandonAudioFocus() {
+        if (audioManager == null) return;
+        try {
+            if (Build.VERSION.SDK_INT >= 26 && focusRequest != null) {
+                audioManager.abandonAudioFocusRequest(focusRequest);
+                focusRequest = null;
+            } else {
+                audioManager.abandonAudioFocus(focusListener);
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void setLiveVolume(float vol) {
+        MediaPlayer mp = livePlayer;
+        if (mp != null) {
+            try { mp.setVolume(vol, vol); } catch (Exception ignored) {}
+        }
+    }
+
+    private void startLiveStream(final boolean forceReprobe) {
+        stopClipPlayback(false);
+        MainActivity.stopPhoneAudioFromAuto();
+        autoStreamWanted = true;
+        sAutoStreaming = true;
+        playerPrepared = false;
+        final int gen = ++streamGeneration;
+
+        requestAudioFocusForStream();
+        updateSessionDisplay("Connecting Airband...", "Finding Local Wi-Fi / Tailscale...", true, "scan");
+        AudioKeepAliveService.updateNotificationState(
+                getApplicationContext(),
+                "Airband Radar • Android Auto",
+                "Connecting to live scanner audio...",
+                true
+        );
+        notifyChildrenChanged(TAB_RADAR);
+
+        cmdExec.execute(() -> {
+            String base = resolveRadarBaseUrl(forceReprobe, true);
+            if (base.isEmpty()) base = resolveRadarBaseUrl(true, true);
+            if (!autoStreamWanted || gen != streamGeneration) return;
+            if (base.isEmpty()) {
+                mainHandler.post(() -> {
+                    boolean vpn = isVpnActive();
+                    updateSessionDisplay(
+                            vpn ? "Radar Server Offline" : "Tailscale VPN Off",
+                            vpn ? "Check PC Airband Radar (:5080)" : "Enable Tailscale Always-on VPN or tap Connect VPN",
+                            false,
+                            "vpn"
+                    );
+                    notifyChildrenChanged(TAB_RADAR);
+                    // Auto-retry in 6s in case Tailscale finishes handshaking shortly after
+                    scheduleStreamReconnect(gen, 6000L);
+                });
+                return;
+            }
+
+            final String activeBase = base;
+            final String streamUrl = activeBase + "/api/live-audio?t=" + System.currentTimeMillis();
+            mainHandler.post(() -> {
+                if (!autoStreamWanted || gen != streamGeneration) return;
+                releaseLivePlayerOnly();
+                try {
+                    MediaPlayer mp = new MediaPlayer();
+                    if (Build.VERSION.SDK_INT >= 21) {
+                        mp.setAudioAttributes(new AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_MEDIA)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                .build());
+                    } else {
+                        mp.setAudioStreamType(AudioManager.STREAM_MUSIC);
+                    }
+                    mp.setDataSource(streamUrl);
+                    mp.setOnPreparedListener(p -> {
+                        mainHandler.removeCallbacks(prepareWatchdogTask);
+                        if (!autoStreamWanted || gen != streamGeneration) {
+                            try { p.release(); } catch (Exception ignored) {}
+                            return;
+                        }
+                        try {
+                            playerPrepared = true;
+                            p.setVolume(1.0f, 1.0f);
+                            p.start();
+                            startStatePoller(activeBase);
+                            String sub = "Live via " + cachedMode + " • " + (bank1OnlyActive ? "Bank 1 Only" : "Scanning");
+                            updateSessionDisplay("Airband Radar • Live", sub, true, "scan");
+                            AudioKeepAliveService.updateNotificationState(
+                                    getApplicationContext(),
+                                    "Airband Radar • Live (" + cachedMode + ")",
+                                    sub,
+                                    true
+                            );
+                            notifyChildrenChanged(TAB_RADAR);
+                        } catch (Exception e) {
+                            scheduleStreamReconnect(gen, 2200L);
+                        }
+                    });
+                    mp.setOnErrorListener((p, what, extra) -> {
+                        mainHandler.removeCallbacks(prepareWatchdogTask);
+                        if (autoStreamWanted && gen == streamGeneration) {
+                            scheduleStreamReconnect(gen, 2200L);
+                        }
+                        return true;
+                    });
+                    mp.setOnCompletionListener(p -> {
+                        mainHandler.removeCallbacks(prepareWatchdogTask);
+                        if (autoStreamWanted && gen == streamGeneration) {
+                            scheduleStreamReconnect(gen, 2000L);
+                        }
+                    });
+                    livePlayer = mp;
+                    mp.prepareAsync();
+                    mainHandler.removeCallbacks(prepareWatchdogTask);
+                    mainHandler.postDelayed(prepareWatchdogTask, 12_000L);
+                } catch (Exception e) {
+                    scheduleStreamReconnect(gen, 2500L);
+                }
+            });
+        });
+    }
+
+    private void scheduleStreamReconnect(final int gen, final long delayMs) {
+        releaseLivePlayerOnly();
+        playerPrepared = false;
+        mainHandler.postDelayed(() -> {
+            if (autoStreamWanted && gen == streamGeneration && !MainActivity.isPhoneLiveAudioActive()) {
+                startLiveStream(true);
+            }
+        }, delayMs);
+    }
+
+    private void releaseLivePlayerOnly() {
+        mainHandler.removeCallbacks(prepareWatchdogTask);
+        MediaPlayer mp = livePlayer;
+        livePlayer = null;
+        if (mp != null) {
+            try { if (mp.isPlaying()) mp.stop(); } catch (Exception ignored) {}
+            try { mp.release(); } catch (Exception ignored) {}
+        }
+    }
+
+    private void stopLiveStream(boolean updateUi) {
+        autoStreamWanted = false;
+        sAutoStreaming = false;
+        playerPrepared = false;
+        streamGeneration++;
+        stopStatePoller();
+        releaseLivePlayerOnly();
+        abandonAudioFocus();
+        if (!MainActivity.isPhoneLiveAudioActive()) {
+            AudioKeepAliveService.stopServiceSafely(getApplicationContext());
+        }
+        if (updateUi) {
+            updateSessionDisplay("Airband Radar • Paused", "Tap Play to resume live audio", false, "scan");
+            notifyChildrenChanged(TAB_RADAR);
+        }
+    }
+
+    // ==================== LIVE RADAR STATE POLLER & BANK 1 CONTROL ====================
+
+    private void startStatePoller(final String base) {
+        stopStatePoller();
+        statePollFuture = pollExec.scheduleWithFixedDelay(() -> {
+            if (!autoStreamWanted || playingClip) return;
+            pollStateOnce(base);
+        }, 400L, 1400L, TimeUnit.MILLISECONDS);
+    }
+
+    private void stopStatePoller() {
+        ScheduledFuture<?> f = statePollFuture;
+        statePollFuture = null;
+        if (f != null) {
+            try { f.cancel(true); } catch (Exception ignored) {}
+        }
+    }
+
+    private JSONObject httpGetJson(String urlStr, int timeoutMs) {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(urlStr).openConnection();
+            conn.setConnectTimeout(timeoutMs);
+            conn.setReadTimeout(timeoutMs);
+            conn.setUseCaches(false);
+            conn.setRequestMethod("GET");
+            if (conn.getResponseCode() == 200) {
+                StringBuilder sb = new StringBuilder();
+                try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                    char[] buf = new char[4096];
+                    int n;
+                    while ((n = br.read(buf)) != -1) sb.append(buf, 0, n);
+                }
+                return new JSONObject(sb.toString());
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+        return null;
+    }
+
+    private void pollStateOnce(String base) {
+        JSONObject st = httpGetJson(base + "/api/state", 2500);
+        if (st == null) return;
+
+        JSONArray acArr = st.optJSONArray("aircraft");
+        trackedAircraftCount = (acArr != null) ? acArr.length() : 0;
+
+        JSONObject sb = st.optJSONObject("scannerBanks");
+        if (sb != null) {
+            boolean wasB1 = bank1OnlyActive;
+            bank1OnlyActive = sb.optBoolean("bank1Only", false);
+            String stTxt = sb.optString("status", "").trim();
+            bankStatusText = !stTxt.isEmpty() ? stTxt : (bank1OnlyActive ? "Bank 1 Only Active" : "Tap to lock Bank 1");
+            if (wasB1 != bank1OnlyActive) {
+                mainHandler.post(() -> notifyChildrenChanged(TAB_RADAR));
+            }
+        }
+
+        JSONObject ac = st.optJSONObject("activeCall");
+        double nowSec = st.optDouble("now", System.currentTimeMillis() / 1000.0);
+        boolean isRecentCall = false;
+        if (ac != null) {
+            boolean isLive = ac.optBoolean("isLive", false);
+            double callTs = ac.optDouble("callTs", 0.0);
+            isRecentCall = isLive || (callTs > 0 && (nowSec - callTs) <= 10.0);
+        }
+
+        if (isRecentCall && ac != null) {
+            String chName = ac.optString("name", "").trim();
+            String freq = ac.optString("freq", "").trim();
+            JSONObject matched = ac.optJSONObject("matched");
+            String title;
+            StringBuilder sub = new StringBuilder();
+            String ttsPhrase = chName;
+
+            if (matched != null) {
+                String cs = matched.optString("callsign", "").trim();
+                String routeStr = formatShortRoute(matched.optJSONObject("route"));
+                int altFt = matched.optInt("alt", 0);
+                double distNm = matched.optDouble("distNm", -1);
+                int conf = ac.optInt("confidence", 0);
+
+                title = !cs.isEmpty() ? (routeStr.isEmpty() ? cs : (cs + " • " + routeStr)) : (!chName.isEmpty() ? chName : "Airband RX");
+                if (!chName.isEmpty()) sub.append(chName);
+                if (!freq.isEmpty()) {
+                    if (sub.length() > 0) sub.append(" ");
+                    sub.append("(").append(freq).append(")");
+                }
+                if (altFt > 0) sub.append(" • FL").append(Math.round(altFt / 100.0));
+                if (distNm >= 0) sub.append(String.format(Locale.UK, " • %.0fnm", distNm));
+                if (conf > 0) sub.append(" • ").append(conf).append("%");
+
+                if (!cs.isEmpty()) {
+                    ttsPhrase = (!chName.isEmpty() ? (chName + ", ") : "") + cs
+                            + (!routeStr.isEmpty() ? (", " + routeStr.replace("→", " to ")) : "");
+                }
+            } else {
+                title = !chName.isEmpty() ? chName : (!freq.isEmpty() ? freq + " MHz" : "Airband RX");
+                if (!freq.isEmpty()) sub.append(freq).append(" MHz");
+                sub.append(sub.length() > 0 ? " • Live RX" : "Live Bank 1 RX");
+            }
+
+            String callId = ac.optString("id", title + "_" + freq);
+            boolean isLiveNow = ac.optBoolean("isLive", false);
+            if (!isLiveNow && !callId.equals(lastSpokenCallId)) {
+                lastSpokenCallId = callId;
+                final String speakStr = ttsPhrase;
+                mainHandler.post(() -> speakCarTts(speakStr));
+            }
+
+            final String fTitle = title;
+            final String fSub = sub.toString();
+            mainHandler.post(() -> {
+                if (!autoStreamWanted || playingClip) return;
+                updateSessionDisplay(fTitle, fSub, true, "rx");
+                AudioKeepAliveService.updateNotificationState(
+                        getApplicationContext(),
+                        "RX: " + fTitle,
+                        fSub,
+                        false
+                );
+            });
+        } else if (autoStreamWanted && !playingClip) {
+            final String fTitle = "Airband Radar • Scanning";
+            final String fSub = trackedAircraftCount + " aircraft • " + (bank1OnlyActive ? "Bank 1 Only" : bankStatusText) + " • " + cachedMode;
+            mainHandler.post(() -> {
+                if (!autoStreamWanted || playingClip) return;
+                updateSessionDisplay(fTitle, fSub, true, "scan");
+            });
+        }
+    }
+
+    private String formatShortRoute(JSONObject rt) {
+        if (rt == null) return "";
+        String o = rt.optString("originCode", "").trim();
+        String d = rt.optString("destCode", "").trim();
+        if (!o.isEmpty() && !d.isEmpty()) return o + "→" + d;
+        return "";
+    }
+
+    private void triggerBank1ToggleAsync() {
+        final String action = bank1OnlyActive ? "restore" : "bank1";
+        updateSessionDisplay(
+                bank1OnlyActive ? "Restoring Banks..." : "Switching to Bank 1...",
+                "Controlling UBCD260DN via PC Radar",
+                lastPlaying,
+                "bank"
+        );
+        cmdExec.execute(() -> {
+            String base = resolveRadarBaseUrl(false, true);
+            if (base.isEmpty()) base = resolveRadarBaseUrl(true, true);
+            if (base.isEmpty()) {
+                mainHandler.post(() -> updateSessionDisplay("Radar Offline", "Check Tailscale VPN", lastPlaying, "vpn"));
+                return;
+            }
+            HttpURLConnection conn = null;
+            try {
+                conn = (HttpURLConnection) new URL(base + "/api/banks").openConnection();
+                conn.setConnectTimeout(3500);
+                conn.setReadTimeout(4500);
+                conn.setRequestMethod("POST");
+                conn.setRequestProperty("Content-Type", "application/json");
+                conn.setDoOutput(true);
+                byte[] body = ("{\"action\":\"" + action + "\"}").getBytes(StandardCharsets.UTF_8);
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(body);
+                    os.flush();
+                }
+                int code = conn.getResponseCode();
+                if (code == 200) {
+                    mainHandler.post(() -> {
+                        bank1OnlyActive = "bank1".equals(action);
+                        bankStatusText = bank1OnlyActive ? "Switching to Bank 1..." : "Restoring banks...";
+                        updateSessionDisplay(
+                                bank1OnlyActive ? "Bank 1 Only ✓" : "Restoring Banks ✓",
+                                "Scanner updating via ProScan",
+                                lastPlaying,
+                                "bank"
+                        );
+                        notifyChildrenChanged(TAB_RADAR);
+                    });
+                } else {
+                    mainHandler.post(() -> updateSessionDisplay("Bank Switch Failed", "Set ProScan password in App Settings", lastPlaying, "vpn"));
+                }
+            } catch (Exception e) {
+                mainHandler.post(() -> updateSessionDisplay("Bank Switch Error", "Check server connection", lastPlaying, "vpn"));
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        });
+    }
+
+    // ==================== CALLS & AIRCRAFT BROWSE FETCHERS ====================
+
+    private List<MediaBrowser.MediaItem> fetchRecentCallsItems() {
+        List<MediaBrowser.MediaItem> items = new ArrayList<>();
+        String base = resolveRadarBaseUrl(false, true);
+        if (base.isEmpty()) {
+            items.add(makePlayable("act:reconnect", "Airband Radar Offline",
+                    isVpnActive() ? "Tap to reconnect to PC (:5080)" : "Tap to start Tailscale VPN",
+                    R.drawable.ic_auto_vpn));
+            return items;
+        }
+        JSONObject st = httpGetJson(base + "/api/state", 3500);
+        if (st != null) {
+            JSONArray calls = st.optJSONArray("calls");
+            if (calls != null) {
+                synchronized (cachedCalls) {
+                    cachedCalls.clear();
+                    int limit = Math.min(30, calls.length());
+                    for (int i = 0; i < limit; i++) {
+                        JSONObject c = calls.optJSONObject(i);
+                        if (c == null) continue;
+                        String ch = c.optString("name", "").trim();
+                        String freq = c.optString("freq", "").trim();
+                        String tStr = c.optString("timeStr", "").trim();
+                        String fileId = c.optString("fileId", "").trim();
+                        JSONObject m = c.optJSONObject("matched");
+                        String cs = (m != null) ? m.optString("callsign", "").trim() : "";
+                        String rt = (m != null) ? formatShortRoute(m.optJSONObject("route")) : "";
+                        int conf = c.optInt("confidence", 0);
+
+                        String title = !cs.isEmpty()
+                                ? (cs + (!rt.isEmpty() ? (" • " + rt) : "") + (!ch.isEmpty() ? (" (" + ch + ")") : ""))
+                                : (!ch.isEmpty() ? ch : (freq + " MHz"));
+                        StringBuilder sub = new StringBuilder();
+                        if (!tStr.isEmpty()) sub.append(tStr);
+                        if (!freq.isEmpty()) {
+                            if (sub.length() > 0) sub.append(" • ");
+                            sub.append(freq);
+                        }
+                        if (conf > 0) sub.append(" • ").append(conf).append("%");
+                        if (!fileId.isEmpty()) sub.append(" • Tap to replay");
+
+                        String playUrl = "";
+                        if (!fileId.isEmpty()) {
+                            try {
+                                playUrl = base + "/api/play?id=" + URLEncoder.encode(fileId, "UTF-8");
+                            } catch (Exception ignored) {}
+                        }
+                        int idx = cachedCalls.size();
+                        cachedCalls.add(new CallClip(fileId, title, sub.toString(), playUrl));
+                        items.add(makePlayable("call_idx:" + idx, title, sub.toString(), R.drawable.ic_auto_calls));
+                    }
+                }
+            }
+        }
+        if (items.isEmpty()) {
+            items.add(makePlayable("act:toggle_audio", "No Recent Bank 1 Calls Yet",
+                    "Tap to start Live Airband Audio", R.drawable.ic_auto_calls));
+        }
+        return items;
+    }
+
+    private List<MediaBrowser.MediaItem> fetchNearbyAircraftItems() {
+        List<MediaBrowser.MediaItem> items = new ArrayList<>();
+        String base = resolveRadarBaseUrl(false, true);
+        if (base.isEmpty()) {
+            items.add(makePlayable("act:reconnect", "Airband Radar Offline",
+                    isVpnActive() ? "Tap to reconnect to PC (:5080)" : "Tap to start Tailscale VPN",
+                    R.drawable.ic_auto_vpn));
+            return items;
+        }
+        JSONObject st = httpGetJson(base + "/api/state", 3500);
+        if (st != null) {
+            JSONArray acs = st.optJSONArray("aircraft");
+            if (acs != null) {
+                int limit = Math.min(30, acs.length());
+                for (int i = 0; i < limit; i++) {
+                    JSONObject a = acs.optJSONObject(i);
+                    if (a == null) continue;
+                    String cs = a.optString("callsign", "").trim();
+                    if (cs.isEmpty()) cs = a.optString("hex", "").toUpperCase(Locale.ROOT);
+                    String type = a.optString("type", "").trim();
+                    String rt = formatShortRoute(a.optJSONObject("route"));
+                    int alt = a.optInt("alt", 0);
+                    double dist = a.optDouble("distNm", -1);
+                    String title = cs + (!rt.isEmpty() ? (" • " + rt) : "") + (!type.isEmpty() ? (" (" + type + ")") : "");
+                    StringBuilder sub = new StringBuilder();
+                    if (alt > 0) sub.append("FL").append(Math.round(alt / 100.0));
+                    if (dist >= 0) {
+                        if (sub.length() > 0) sub.append(" • ");
+                        sub.append(String.format(Locale.UK, "%.1f nm", dist));
+                    }
+                    items.add(makePlayable("plane:" + cs, title, sub.toString(), R.drawable.ic_auto_plane));
+                }
+            }
+        }
+        if (items.isEmpty()) {
+            items.add(makePlayable("act:reconnect", "No Aircraft In Range",
+                    "Tap to refresh radar feed", R.drawable.ic_auto_plane));
+        }
+        return items;
+    }
+
+    private void playCallClipAt(final int idx) {
+        final CallClip clip;
+        synchronized (cachedCalls) {
+            if (idx < 0 || idx >= cachedCalls.size()) return;
+            clip = cachedCalls.get(idx);
+        }
+        if (clip.playUrl == null || clip.playUrl.isEmpty()) {
+            if (!autoStreamWanted) startLiveStream(false);
+            return;
+        }
+        stopClipPlayback(false);
+        playingClip = true;
+        setLiveVolume(0.0f);
+        requestAudioFocusForStream();
+        updateSessionDisplay(clip.title, "Replaying Call Clip...", true, "rx");
+
+        browseExec.execute(() -> {
+            try {
+                MediaPlayer mp = new MediaPlayer();
+                if (Build.VERSION.SDK_INT >= 21) {
+                    mp.setAudioAttributes(new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build());
+                } else {
+                    mp.setAudioStreamType(AudioManager.STREAM_MUSIC);
+                }
+                mp.setDataSource(clip.playUrl);
+                mp.setOnPreparedListener(p -> {
+                    try {
+                        p.start();
+                        mainHandler.post(() -> updateSessionDisplay(clip.title, clip.subtitle, true, "rx"));
+                    } catch (Exception ignored) {}
+                });
+                mp.setOnCompletionListener(p -> mainHandler.post(() -> stopClipPlayback(true)));
+                mp.setOnErrorListener((p, w, ex) -> {
+                    mainHandler.post(() -> stopClipPlayback(true));
+                    return true;
+                });
+                clipPlayer = mp;
+                mp.prepareAsync();
+            } catch (Exception e) {
+                mainHandler.post(() -> stopClipPlayback(true));
+            }
+        });
+    }
+
+    private void stopClipPlayback(boolean restoreLive) {
+        playingClip = false;
+        MediaPlayer mp = clipPlayer;
+        clipPlayer = null;
+        if (mp != null) {
+            try { if (mp.isPlaying()) mp.stop(); } catch (Exception ignored) {}
+            try { mp.release(); } catch (Exception ignored) {}
+        }
+        if (restoreLive) {
+            setLiveVolume(1.0f);
+            if (autoStreamWanted) {
+                updateSessionDisplay("Airband Radar • Live", "Live via " + cachedMode, true, "scan");
+            }
+        }
+    }
+
+    // ==================== DYNAMIC 512x512 CAR RADAR ARTWORK ====================
+
+    private Bitmap getOrRenderRadarArt(String title, String subtitle, String mode) {
+        String key = mode + "|" + title + "|" + subtitle + "|" + bank1OnlyActive + "|" + cachedMode;
+        if (cachedArt != null && key.equals(lastArtKey)) return cachedArt;
+        lastArtKey = key;
+
+        int bgCol = Color.parseColor("#06101D");
+        int borderCol = Color.parseColor("#38BDF8");
+        int pillBg = Color.parseColor("#0C2A45");
+        int accentCol = Color.parseColor("#38BDF8");
+        String badgeText = "◉ AIRBAND RADAR";
+        if ("rx".equals(mode)) {
+            bgCol = Color.parseColor("#041C13");
+            borderCol = Color.parseColor("#10B981");
+            pillBg = Color.parseColor("#064E3B");
+            accentCol = Color.parseColor("#34D399");
+            badgeText = "● LIVE AIRBAND RX";
+        } else if ("bank".equals(mode)) {
+            bgCol = Color.parseColor("#0E1128");
+            borderCol = Color.parseColor("#818CF8");
+            pillBg = Color.parseColor("#252360");
+            accentCol = Color.parseColor("#A5B4FC");
+            badgeText = "SCANNER BANKS";
+        } else if ("vpn".equals(mode)) {
+            bgCol = Color.parseColor("#1F1016");
+            borderCol = Color.parseColor("#F59E0B");
+            pillBg = Color.parseColor("#451A03");
+            accentCol = Color.parseColor("#FBBF24");
+            badgeText = "TAILSCALE VPN";
+        }
+
+        Bitmap bmp = Bitmap.createBitmap(512, 512, Bitmap.Config.ARGB_8888);
+        Canvas c = new Canvas(bmp);
+        Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        c.drawColor(bgCol);
+        // Subtle radar range rings in background
+        p.setStyle(Paint.Style.STROKE);
+        p.setStrokeWidth(2.5f);
+        p.setColor(Color.argb(38, Color.red(accentCol), Color.green(accentCol), Color.blue(accentCol)));
+        c.drawCircle(256, 260, 170, p);
+        c.drawCircle(256, 260, 110, p);
+
+        p.setStrokeWidth(10f);
+        p.setColor(borderCol);
+        c.drawRoundRect(new RectF(16, 16, 496, 496), 36, 36, p);
+
+        // Top badge pill
+        p.setStyle(Paint.Style.FILL);
+        p.setColor(pillBg);
+        c.drawRoundRect(new RectF(76, 46, 436, 108), 31, 31, p);
+        p.setColor(accentCol);
+        p.setTextAlign(Paint.Align.CENTER);
+        p.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+        p.setTextSize(28f);
+        c.drawText(badgeText, 256, 87, p);
+
+        // Big Title
+        String big = title != null ? title.trim() : "AIRBAND RADAR";
+        List<String> lines = new ArrayList<>();
+        if (big.length() <= 16) {
+            lines.add(big);
+        } else {
+            int sp = big.lastIndexOf(' ', 16);
+            if (sp <= 2) sp = big.indexOf(' ', 10);
+            if (sp > 2 && sp < big.length() - 1) {
+                lines.add(big.substring(0, sp).trim());
+                String rest = big.substring(sp + 1).trim();
+                lines.add(rest.length() > 18 ? rest.substring(0, 17) + "…" : rest);
+            } else {
+                lines.add(big.substring(0, 16) + "…");
+            }
+        }
+        p.setColor(Color.WHITE);
+        p.setTextSize(lines.size() == 1 ? (big.length() > 12 ? 42f : 52f) : 40f);
+        if (lines.size() == 1) {
+            c.drawText(lines.get(0), 256, 236, p);
+        } else {
+            c.drawText(lines.get(0), 256, 212, p);
+            c.drawText(lines.get(1), 256, 266, p);
+        }
+
+        // Subtitle
+        String subLine = subtitle != null ? subtitle.trim() : "";
+        if (subLine.length() > 34) subLine = subLine.substring(0, 33) + "…";
+        p.setColor(Color.parseColor("#CBD5E1"));
+        p.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.NORMAL));
+        p.setTextSize(23f);
+        c.drawText(subLine, 256, 324, p);
+
+        // Signal bars
+        int[] heights = "rx".equals(mode)
+                ? new int[]{42, 68, 86, 58, 92, 74, 48, 80, 62}
+                : new int[]{22, 34, 28, 44, 30, 38, 24, 32, 20};
+        int barW = 24, gap = 14;
+        int startX = (512 - (heights.length * barW + (heights.length - 1) * gap)) / 2;
+        int baseY = 432;
+        p.setColor(accentCol);
+        for (int i = 0; i < heights.length; i++) {
+            int x = startX + i * (barW + gap);
+            c.drawRoundRect(new RectF(x, baseY - heights[i], x + barW, baseY), 6, 6, p);
+        }
+
+        // Footer
+        String footer = cachedMode + " • " + (bank1OnlyActive ? "BANK 1 ONLY" : "SCANNER") + " • " + (autoStreamWanted ? "AUDIO ON" : "PAUSED");
+        p.setColor(Color.parseColor("#94A3B8"));
+        p.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+        p.setTextSize(19f);
+        c.drawText(footer, 256, 474, p);
+
+        cachedArt = bmp;
+        return bmp;
+    }
+
+    private void updateSessionDisplay(String title, String subtitle, boolean playing, String mode) {
+        if (session == null) return;
+        if (title != null && !title.trim().isEmpty()) lastTitle = title.trim();
+        if (subtitle != null && !subtitle.trim().isEmpty()) lastSubtitle = subtitle.trim();
+        if (mode != null && !mode.isEmpty()) lastMode = mode;
+        lastPlaying = playing;
+
+        try {
+            Bitmap art = getOrRenderRadarArt(lastTitle, lastSubtitle, lastMode);
+            session.setMetadata(new MediaMetadata.Builder()
+                    .putString(MediaMetadata.METADATA_KEY_TITLE, lastTitle)
+                    .putString(MediaMetadata.METADATA_KEY_ARTIST, lastSubtitle)
+                    .putString(MediaMetadata.METADATA_KEY_ALBUM, "Swansea Airband Radar")
+                    .putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, art)
+                    .putBitmap(MediaMetadata.METADATA_KEY_ART, art)
+                    .build());
+
+            long actions = PlaybackState.ACTION_PLAY
+                    | PlaybackState.ACTION_PAUSE
+                    | PlaybackState.ACTION_PLAY_PAUSE
+                    | PlaybackState.ACTION_STOP
+                    | PlaybackState.ACTION_PLAY_FROM_MEDIA_ID;
+
+            boolean ttsOn = prefs.getBoolean("tts_enabled", false);
+            PlaybackState.Builder psb = new PlaybackState.Builder()
+                    .setActions(actions)
+                    .setState(lastPlaying ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED,
+                            PlaybackState.PLAYBACK_POSITION_UNKNOWN,
+                            lastPlaying ? 1.0f : 0.0f)
+                    .addCustomAction(new PlaybackState.CustomAction.Builder(
+                            CUSTOM_BANK1,
+                            bank1OnlyActive ? "Restore Banks" : "Bank 1 Only",
+                            R.drawable.ic_auto_bank1).build())
+                    .addCustomAction(new PlaybackState.CustomAction.Builder(
+                            CUSTOM_TTS,
+                            ttsOn ? "TTS: ON" : "TTS: OFF",
+                            R.drawable.ic_auto_tts).build())
+                    .addCustomAction(new PlaybackState.CustomAction.Builder(
+                            CUSTOM_RECONNECT,
+                            "Reconnect / VPN",
+                            R.drawable.ic_auto_reconnect).build());
+
+            session.setPlaybackState(psb.build());
+        } catch (Exception ignored) {}
+    }
+
+    // ==================== MEDIA SESSION CALLBACK ====================
+
+    private final class AutoSessionCallback extends MediaSession.Callback {
+        @Override
+        public void onPlay() {
+            startLiveStream(false);
+        }
+
+        @Override
+        public void onPause() {
+            stopClipPlayback(false);
+            stopLiveStream(true);
+        }
+
+        @Override
+        public void onStop() {
+            stopClipPlayback(false);
+            stopLiveStream(true);
+        }
+
+        @Override
+        public void onCustomAction(String action, Bundle extras) {
+            if (CUSTOM_BANK1.equals(action)) {
+                triggerBank1ToggleAsync();
+            } else if (CUSTOM_TTS.equals(action)) {
+                boolean next = !prefs.getBoolean("tts_enabled", false);
+                prefs.edit().putBoolean("tts_enabled", next).apply();
+                updateSessionDisplay(lastTitle, next ? "Car Voice TTS: ON" : "Car Voice TTS: OFF", lastPlaying, lastMode);
+                notifyChildrenChanged(TAB_RADAR);
+                if (next) speakCarTts("Airband voice readout enabled");
+            } else if (CUSTOM_RECONNECT.equals(action)) {
+                sendTailscaleConnectBroadcast();
+                startLiveStream(true);
+            }
+        }
+
+        @Override
+        public void onPlayFromMediaId(String mediaId, Bundle extras) {
+            if (mediaId == null) return;
+            if ("act:toggle_audio".equals(mediaId)) {
+                if (autoStreamWanted) stopLiveStream(true);
+                else startLiveStream(false);
+            } else if ("act:toggle_bank1".equals(mediaId)) {
+                triggerBank1ToggleAsync();
+            } else if ("act:toggle_tts".equals(mediaId)) {
+                onCustomAction(CUSTOM_TTS, null);
+            } else if ("act:connect_vpn".equals(mediaId)) {
+                sendTailscaleConnectBroadcast();
+                updateSessionDisplay("Starting Tailscale VPN...", "Connecting tunnel to Airband Radar", lastPlaying, "vpn");
+                cmdExec.execute(() -> {
+                    String base = resolveRadarBaseUrl(true, true);
+                    mainHandler.post(() -> {
+                        if (!base.isEmpty()) {
+                            updateSessionDisplay("Connected (" + cachedMode + ")", "Airband Radar Ready", lastPlaying, "scan");
+                            if (autoStreamWanted) startLiveStream(false);
+                        } else {
+                            updateSessionDisplay("Tailscale VPN Off", "Enable Always-on VPN in Tailscale app", lastPlaying, "vpn");
+                        }
+                        notifyChildrenChanged(TAB_RADAR);
+                    });
+                });
+            } else if ("act:reconnect".equals(mediaId)) {
+                sendTailscaleConnectBroadcast();
+                startLiveStream(true);
+            } else if (mediaId.startsWith("call_idx:")) {
+                try {
+                    int idx = Integer.parseInt(mediaId.substring("call_idx:".length()));
+                    playCallClipAt(idx);
+                } catch (Exception ignored) {}
+            } else if (mediaId.startsWith("plane:")) {
+                if (!autoStreamWanted) startLiveStream(false);
+            }
+        }
+    }
+}
