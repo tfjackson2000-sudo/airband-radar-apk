@@ -1540,48 +1540,49 @@ public class MainActivity extends Activity {
     private volatile boolean exitingApp = false;
 
     private JSONObject fetchScannerBanksJson(String baseUrl) {
-        HttpURLConnection conn = null;
-        try {
-            conn = (HttpURLConnection) new URL(baseUrl + "/api/state").openConnection();
-            conn.setConnectTimeout(1800);
-            conn.setReadTimeout(2200);
-            conn.setUseCaches(false);
-            conn.setRequestMethod("GET");
-            if (conn.getResponseCode() != 200) return null;
-            StringBuilder sb = new StringBuilder();
-            try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
-                char[] buf = new char[4096];
-                int n;
-                while ((n = br.read(buf)) != -1) sb.append(buf, 0, n);
-            }
-            JSONObject st = new JSONObject(sb.toString());
-            return st.optJSONObject("scannerBanks");
-        } catch (Exception ignored) {
-            return null;
-        } finally {
-            if (conn != null) {
-                try { conn.disconnect(); } catch (Exception ignored) {}
+        String[] paths = new String[] { "/api/banks", "/api/state" };
+        for (String path : paths) {
+            HttpURLConnection conn = null;
+            try {
+                conn = (HttpURLConnection) new URL(baseUrl + path).openConnection();
+                conn.setConnectTimeout(3500);
+                conn.setReadTimeout(4500);
+                conn.setUseCaches(false);
+                conn.setRequestMethod("GET");
+                int code = conn.getResponseCode();
+                if (code == 404) continue;
+                if (code != 200) return null;
+                StringBuilder sb = new StringBuilder();
+                try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                    char[] buf = new char[4096];
+                    int n;
+                    while ((n = br.read(buf)) != -1) sb.append(buf, 0, n);
+                }
+                JSONObject st = new JSONObject(sb.toString());
+                JSONObject banks = st.optJSONObject("scannerBanks");
+                if (banks != null) return banks;
+            } catch (Exception ignored) {
+                if ("/api/banks".equals(path)) return null;
+            } finally {
+                if (conn != null) {
+                    try { conn.disconnect(); } catch (Exception ignored) {}
+                }
             }
         }
+        return null;
     }
 
     private String revertScannerToAwaySync(String baseUrl) {
         if (baseUrl == null || baseUrl.isEmpty()) return "offline";
-        JSONObject initBanks = fetchScannerBanksJson(baseUrl);
-        if (initBanks == null) return "offline";
-        if (initBanks.optBoolean("busy", false) || !initBanks.optBoolean("bank1Only", false)) {
-            // Already switched away from Bank 1 Only (e.g. ProScan took over) — do not overwrite!
-            return "skipped";
-        }
         HttpURLConnection conn = null;
         try {
             conn = (HttpURLConnection) new URL(baseUrl + "/api/banks").openConnection();
-            conn.setConnectTimeout(1800);
-            conn.setReadTimeout(2500);
+            conn.setConnectTimeout(3500);
+            conn.setReadTimeout(4500);
             conn.setRequestMethod("POST");
             conn.setRequestProperty("Content-Type", "application/json");
             conn.setDoOutput(true);
-            byte[] body = "{\"action\":\"set\",\"banks\":[\"6\",\"7\",\"8\",\"9\",\"0\"]}".getBytes(StandardCharsets.UTF_8);
+            byte[] body = "{\"action\":\"set\",\"banks\":[\"6\",\"7\",\"8\",\"9\",\"0\"],\"onlyIfBank1\":true}".getBytes(StandardCharsets.UTF_8);
             try (OutputStream os = conn.getOutputStream()) {
                 os.write(body);
                 os.flush();
@@ -1607,19 +1608,22 @@ public class MainActivity extends Activity {
             }
         }
 
-        // Poll /api/state until PC finishes toggling & verifying the UBCD260DN LCD (typically 4-6s)
-        long deadline = System.currentTimeMillis() + 20000L;
+        // Poll tiny /api/banks (~150B) until PC finishes toggling & verifying the UBCD260DN LCD (typically 4-6s)
+        long deadline = System.currentTimeMillis() + 24000L;
         int consecErrors = 0;
         while (System.currentTimeMillis() < deadline) {
-            try { Thread.sleep(650L); } catch (InterruptedException ignored) { break; }
+            try { Thread.sleep(600L); } catch (InterruptedException ignored) { break; }
             JSONObject banks = fetchScannerBanksJson(baseUrl);
             if (banks == null) {
-                if (++consecErrors >= 3) return "offline";
+                if (++consecErrors >= 6) return "lost_poll";
                 continue;
             }
             consecErrors = 0;
             if (banks.optBoolean("busy", false)) {
                 continue;
+            }
+            if (banks.optBoolean("skipped", false)) {
+                return "skipped";
             }
             String lastErr = banks.optString("lastErr", "").trim();
             if (!lastErr.isEmpty()) {
@@ -1650,6 +1654,7 @@ public class MainActivity extends Activity {
     }
 
     private void finishExitFinal(final boolean shouldDisconnectTs, final long extraDelayMs) {
+        setBgServiceRunning(false);
         if (shouldDisconnectTs) {
             sendTailscaleDisconnectBroadcast();
         }
@@ -1676,7 +1681,8 @@ public class MainActivity extends Activity {
     private void closeAndExitApp() {
         if (exitingApp) return;
         exitingApp = true;
-        setBgServiceRunning(false);
+        sPhoneLiveAudioActive = false;
+        abandonSharedAppAudioFocusIfIdle();
         AudioKeepAliveService.setStopAudioCallback(null);
         final String exitBase = activeUrl;
         final boolean shouldRevertAway = !AirbandAutoMediaService.isAnyAutoAudioActive()
@@ -1695,6 +1701,14 @@ public class MainActivity extends Activity {
             } catch (Exception ignored) {}
         }
         if (shouldRevertAway) {
+            // Keep a brief foreground service alive while off-screen so Android never blocks background network polling!
+            bgAudioActive = true;
+            AudioKeepAliveService.updateNotificationState(
+                    this,
+                    "Airband Radar • Exiting",
+                    "Confirming scanner AWAY / REC (67890)...",
+                    true
+            );
             // Take the app off screen immediately while confirming the scanner LCD in the background!
             try { moveTaskToBack(true); } catch (Exception ignored) {}
             Thread t = new Thread(() -> {
@@ -1715,6 +1729,9 @@ public class MainActivity extends Activity {
                     } else if ("timeout".equals(res)) {
                         Toast.makeText(getApplicationContext(), "Scanner revert timed out — check ProScan", Toast.LENGTH_LONG).show();
                         finishExitFinal(shouldDisconnectTs, 450L);
+                    } else if ("lost_poll".equals(res)) {
+                        Toast.makeText(getApplicationContext(), "AWAY revert sent — lost connection while confirming", Toast.LENGTH_LONG).show();
+                        finishExitFinal(shouldDisconnectTs, 450L);
                     } else if ("offline".equals(res)) {
                         Toast.makeText(getApplicationContext(), "PC unreachable — scanner banks unchanged", Toast.LENGTH_SHORT).show();
                         finishExitFinal(shouldDisconnectTs, 450L);
@@ -1727,6 +1744,7 @@ public class MainActivity extends Activity {
             t.start();
             return;
         }
+        setBgServiceRunning(false);
         finishExitFinal(shouldDisconnectTs, 0L);
     }
 
@@ -2061,6 +2079,12 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void connectTailscale() {
             mainHandler.post(MainActivity.this::openTailscaleAppForConnect);
+        }
+
+        @JavascriptInterface
+        public void showToast(final String msg) {
+            if (msg == null || msg.trim().isEmpty()) return;
+            mainHandler.post(() -> Toast.makeText(getApplicationContext(), msg.trim(), Toast.LENGTH_LONG).show());
         }
     }
 }
