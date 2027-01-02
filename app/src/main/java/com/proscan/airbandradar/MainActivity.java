@@ -18,6 +18,8 @@ import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
 import android.media.AudioManager;
@@ -95,6 +97,7 @@ public class MainActivity extends Activity {
     private WebView webView;
     private LinearLayout splashOverlay;
     private TextView splashStatus;
+    private Button splashRetryBtn;
     private Button splashTailscaleBtn;
     private SharedPreferences prefs;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -212,6 +215,9 @@ public class MainActivity extends Activity {
                 super.onPageFinished(view, url);
                 hideSplash();
                 injectAppControls(view);
+                if (isTelevisionDevice()) {
+                    mainHandler.postDelayed(() -> dispatchJsRemoteKey("init"), 550L);
+                }
             }
 
             @Override
@@ -485,6 +491,31 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) {}
     }
 
+    private void styleSplashTvButton(Button btn, int normalBg, int focusedBg) {
+        float d = getResources().getDisplayMetrics().density;
+        GradientDrawable norm = new GradientDrawable();
+        norm.setColor(normalBg);
+        norm.setCornerRadius(10f * d);
+        norm.setStroke((int) (1.5f * d), Color.parseColor("#475569"));
+
+        GradientDrawable foc = new GradientDrawable();
+        foc.setColor(focusedBg);
+        foc.setCornerRadius(10f * d);
+        foc.setStroke((int) (3.5f * d), Color.parseColor("#FACC15"));
+
+        StateListDrawable sld = new StateListDrawable();
+        sld.addState(new int[]{android.R.attr.state_focused}, foc);
+        sld.addState(new int[]{android.R.attr.state_pressed}, foc);
+        sld.addState(new int[]{}, norm);
+
+        btn.setBackground(sld);
+        btn.setTextColor(Color.WHITE);
+        btn.setTypeface(Typeface.DEFAULT_BOLD);
+        btn.setFocusable(true);
+        btn.setFocusableInTouchMode(false);
+        btn.setPadding((int) (16 * d), (int) (10 * d), (int) (16 * d), (int) (10 * d));
+    }
+
     private LinearLayout buildSplashOverlay() {
         float d = getResources().getDisplayMetrics().density;
         LinearLayout box = new LinearLayout(this);
@@ -516,13 +547,15 @@ public class MainActivity extends Activity {
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER);
 
-        Button retryBtn = new Button(this);
-        retryBtn.setText("RETRY");
-        retryBtn.setOnClickListener(v -> connectSmart());
-        row.addView(retryBtn);
+        splashRetryBtn = new Button(this);
+        splashRetryBtn.setText("RETRY");
+        styleSplashTvButton(splashRetryBtn, Color.parseColor("#1E293B"), Color.parseColor("#0284C7"));
+        splashRetryBtn.setOnClickListener(v -> connectSmart());
+        row.addView(splashRetryBtn);
 
         Button cfgBtn = new Button(this);
         cfgBtn.setText("SERVER URLS");
+        styleSplashTvButton(cfgBtn, Color.parseColor("#1E293B"), Color.parseColor("#0284C7"));
         cfgBtn.setOnClickListener(v -> showServerConfigDialog());
         LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -531,8 +564,7 @@ public class MainActivity extends Activity {
 
         Button exitBtn = new Button(this);
         exitBtn.setText("EXIT");
-        exitBtn.setTextColor(Color.WHITE);
-        exitBtn.setBackgroundColor(Color.parseColor("#B91C1C"));
+        styleSplashTvButton(exitBtn, Color.parseColor("#991B1B"), Color.parseColor("#DC2626"));
         exitBtn.setOnClickListener(v -> closeAndExitApp());
         LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -543,8 +575,7 @@ public class MainActivity extends Activity {
 
         splashTailscaleBtn = new Button(this);
         splashTailscaleBtn.setText("OPEN TAILSCALE & CONNECT");
-        splashTailscaleBtn.setTextColor(Color.WHITE);
-        splashTailscaleBtn.setBackgroundColor(Color.parseColor("#0284C7"));
+        styleSplashTvButton(splashTailscaleBtn, Color.parseColor("#0369A1"), Color.parseColor("#0EA5E9"));
         splashTailscaleBtn.setVisibility(View.GONE);
         splashTailscaleBtn.setOnClickListener(v -> openTailscaleAppForConnect());
         LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
@@ -575,6 +606,9 @@ public class MainActivity extends Activity {
             if (splashStatus != null) splashStatus.setText(msg);
             if (splashTailscaleBtn != null) {
                 splashTailscaleBtn.setVisibility(showTailscaleButton ? View.VISIBLE : View.GONE);
+            }
+            if (splashRetryBtn != null) {
+                splashRetryBtn.requestFocus();
             }
         });
     }
@@ -1500,51 +1534,68 @@ public class MainActivity extends Activity {
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
-        if (event != null && event.getAction() == KeyEvent.ACTION_DOWN) {
+        if (event != null) {
             int code = event.getKeyCode();
+            int action = event.getAction();
             boolean splashUp = (splashOverlay != null && splashOverlay.getVisibility() == View.VISIBLE);
-            if (!splashUp) {
-                // Pause / Stop media keys MUST immediately stop playback & TTS (never toggle audio ON!)
-                if (code == KeyEvent.KEYCODE_MEDIA_PAUSE || code == KeyEvent.KEYCODE_MEDIA_STOP) {
-                    if (bgAudioActive || sPhoneLiveAudioActive) {
-                        stopPhoneAudioAndTtsFromExternal();
-                    } else {
-                        stopNativeTts();
-                    }
+
+            boolean isDpadOrNav = (code == KeyEvent.KEYCODE_DPAD_LEFT
+                    || code == KeyEvent.KEYCODE_DPAD_RIGHT
+                    || code == KeyEvent.KEYCODE_DPAD_UP
+                    || code == KeyEvent.KEYCODE_DPAD_DOWN
+                    || code == KeyEvent.KEYCODE_DPAD_CENTER
+                    || (code == KeyEvent.KEYCODE_ENTER && isTelevisionDevice()));
+            boolean isMediaShortcut = (code == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+                    || code == KeyEvent.KEYCODE_MEDIA_PLAY
+                    || code == KeyEvent.KEYCODE_MEDIA_PAUSE
+                    || code == KeyEvent.KEYCODE_MEDIA_STOP
+                    || code == KeyEvent.KEYCODE_MENU
+                    || code == KeyEvent.KEYCODE_MEDIA_FAST_FORWARD
+                    || code == KeyEvent.KEYCODE_MEDIA_REWIND);
+
+            if (!splashUp && (isDpadOrNav || isMediaShortcut)) {
+                // Consume ACTION_UP too so WebView never steals or resets D-pad focus!
+                if (action == KeyEvent.ACTION_UP) {
                     return true;
                 }
-                // Never auto-start audio on unsolicited KEYCODE_MEDIA_PLAY from car Bluetooth / Android Auto!
-                if (code == KeyEvent.KEYCODE_MEDIA_PLAY) {
-                    if (isTelevisionDevice()) {
-                        dispatchJsRemoteKey("audio");
+                if (action == KeyEvent.ACTION_DOWN) {
+                    // Pause / Stop media keys MUST immediately stop playback & TTS (never toggle audio ON!)
+                    if (code == KeyEvent.KEYCODE_MEDIA_PAUSE || code == KeyEvent.KEYCODE_MEDIA_STOP) {
+                        if (bgAudioActive || sPhoneLiveAudioActive) {
+                            stopPhoneAudioAndTtsFromExternal();
+                        } else {
+                            stopNativeTts();
+                        }
                         return true;
                     }
-                    // Ignore when not already playing so car Bluetooth connect never starts audio
-                    return true;
-                }
-                if (code == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) {
-                    if (isTelevisionDevice()) {
-                        dispatchJsRemoteKey("audio");
+                    // Never auto-start audio on unsolicited KEYCODE_MEDIA_PLAY from car Bluetooth / Android Auto!
+                    if (code == KeyEvent.KEYCODE_MEDIA_PLAY) {
+                        if (isTelevisionDevice()) {
+                            dispatchJsRemoteKey("audio");
+                        }
                         return true;
                     }
-                    if (bgAudioActive || sPhoneLiveAudioActive) {
-                        stopPhoneAudioAndTtsFromExternal();
+                    if (code == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) {
+                        if (isTelevisionDevice()) {
+                            dispatchJsRemoteKey("audio");
+                        } else if (bgAudioActive || sPhoneLiveAudioActive) {
+                            stopPhoneAudioAndTtsFromExternal();
+                        }
+                        return true;
                     }
-                    return true;
-                }
-                if (code == KeyEvent.KEYCODE_MENU) {
-                    dispatchJsRemoteKey("settings");
-                    return true;
-                }
-                if (code == KeyEvent.KEYCODE_MEDIA_FAST_FORWARD) {
-                    dispatchJsRemoteKey("tts");
-                    return true;
-                }
-                if (code == KeyEvent.KEYCODE_MEDIA_REWIND) {
-                    dispatchJsRemoteKey("home");
-                    return true;
-                }
-                if (isTelevisionDevice()) {
+                    if (code == KeyEvent.KEYCODE_MENU) {
+                        dispatchJsRemoteKey("settings");
+                        return true;
+                    }
+                    if (code == KeyEvent.KEYCODE_MEDIA_FAST_FORWARD) {
+                        dispatchJsRemoteKey("tts");
+                        return true;
+                    }
+                    if (code == KeyEvent.KEYCODE_MEDIA_REWIND) {
+                        dispatchJsRemoteKey("home");
+                        return true;
+                    }
+                    // Handle DPAD_* unconditionally (not gated on isTelevisionDevice) so Firestick / BT remotes always work!
                     if (code == KeyEvent.KEYCODE_DPAD_LEFT) { dispatchJsRemoteKey("left"); return true; }
                     if (code == KeyEvent.KEYCODE_DPAD_RIGHT) { dispatchJsRemoteKey("right"); return true; }
                     if (code == KeyEvent.KEYCODE_DPAD_UP) { dispatchJsRemoteKey("up"); return true; }
@@ -1555,22 +1606,28 @@ public class MainActivity extends Activity {
                     }
                 }
             }
+
             if (code == KeyEvent.KEYCODE_BACK) {
-                if (splashUp) {
-                    closeAndExitApp();
+                if (action == KeyEvent.ACTION_UP) {
                     return true;
                 }
-                if (webView != null) {
-                    webView.evaluateJavascript(
-                            "(function(){var m=document.getElementById('cfg-modal');if(m&&m.classList.contains('open')){m.classList.remove('open');return 'closed';}return 'open';})();",
-                            val -> {
-                                if (val == null || !val.contains("closed")) {
-                                    if (isTelevisionDevice()) showExitConfirmDialog();
-                                    else moveTaskToBack(true);
+                if (action == KeyEvent.ACTION_DOWN) {
+                    if (splashUp) {
+                        closeAndExitApp();
+                        return true;
+                    }
+                    if (webView != null) {
+                        webView.evaluateJavascript(
+                                "(function(){var m=document.getElementById('cfg-modal');if(m&&m.classList.contains('open')){if(window.__onTvRemoteKey)window.__onTvRemoteKey('close_modal');else m.classList.remove('open');return 'closed';}return 'open';})();",
+                                val -> {
+                                    if (val == null || !val.contains("closed")) {
+                                        if (isTelevisionDevice()) showExitConfirmDialog();
+                                        else moveTaskToBack(true);
+                                    }
                                 }
-                            }
-                    );
-                    return true;
+                        );
+                        return true;
+                    }
                 }
             }
         }
