@@ -1539,40 +1539,45 @@ public class MainActivity extends Activity {
 
     private volatile boolean exitingApp = false;
 
+    private JSONObject fetchScannerBanksJson(String baseUrl) {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(baseUrl + "/api/state").openConnection();
+            conn.setConnectTimeout(1800);
+            conn.setReadTimeout(2200);
+            conn.setUseCaches(false);
+            conn.setRequestMethod("GET");
+            if (conn.getResponseCode() != 200) return null;
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                char[] buf = new char[4096];
+                int n;
+                while ((n = br.read(buf)) != -1) sb.append(buf, 0, n);
+            }
+            JSONObject st = new JSONObject(sb.toString());
+            return st.optJSONObject("scannerBanks");
+        } catch (Exception ignored) {
+            return null;
+        } finally {
+            if (conn != null) {
+                try { conn.disconnect(); } catch (Exception ignored) {}
+            }
+        }
+    }
+
     private String revertScannerToAwaySync(String baseUrl) {
         if (baseUrl == null || baseUrl.isEmpty()) return "offline";
-        HttpURLConnection stConn = null;
-        try {
-            stConn = (HttpURLConnection) new URL(baseUrl + "/api/state").openConnection();
-            stConn.setConnectTimeout(1500);
-            stConn.setReadTimeout(1500);
-            stConn.setUseCaches(false);
-            stConn.setRequestMethod("GET");
-            if (stConn.getResponseCode() == 200) {
-                StringBuilder sb = new StringBuilder();
-                try (BufferedReader br = new BufferedReader(new InputStreamReader(stConn.getInputStream(), StandardCharsets.UTF_8))) {
-                    char[] buf = new char[4096];
-                    int n;
-                    while ((n = br.read(buf)) != -1) sb.append(buf, 0, n);
-                }
-                JSONObject st = new JSONObject(sb.toString());
-                JSONObject banks = st.optJSONObject("scannerBanks");
-                if (banks != null && (banks.optBoolean("busy", false) || !banks.optBoolean("bank1Only", false))) {
-                    // Already switched away from Bank 1 Only (e.g. ProScan took over) — do not overwrite!
-                    return "skipped";
-                }
-            }
-        } catch (Exception ignored) {
-        } finally {
-            if (stConn != null) {
-                try { stConn.disconnect(); } catch (Exception ignored) {}
-            }
+        JSONObject initBanks = fetchScannerBanksJson(baseUrl);
+        if (initBanks == null) return "offline";
+        if (initBanks.optBoolean("busy", false) || !initBanks.optBoolean("bank1Only", false)) {
+            // Already switched away from Bank 1 Only (e.g. ProScan took over) — do not overwrite!
+            return "skipped";
         }
         HttpURLConnection conn = null;
         try {
             conn = (HttpURLConnection) new URL(baseUrl + "/api/banks").openConnection();
             conn.setConnectTimeout(1800);
-            conn.setReadTimeout(2200);
+            conn.setReadTimeout(2500);
             conn.setRequestMethod("POST");
             conn.setRequestProperty("Content-Type", "application/json");
             conn.setDoOutput(true);
@@ -1581,7 +1586,19 @@ public class MainActivity extends Activity {
                 os.write(body);
                 os.flush();
             }
-            return (conn.getResponseCode() == 200) ? "reverted" : "offline";
+            if (conn.getResponseCode() != 200) return "offline";
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                char[] buf = new char[1024];
+                int n;
+                while ((n = br.read(buf)) != -1) sb.append(buf, 0, n);
+            }
+            JSONObject resp = new JSONObject(sb.toString());
+            if (!resp.optBoolean("ok", false)) {
+                String msg = resp.optString("msg", "").trim();
+                if (msg.toLowerCase().contains("already in progress")) return "skipped";
+                return "err:" + (msg.isEmpty() ? "Request rejected" : msg);
+            }
         } catch (Exception ignored) {
             return "offline";
         } finally {
@@ -1589,6 +1606,47 @@ public class MainActivity extends Activity {
                 try { conn.disconnect(); } catch (Exception ignored) {}
             }
         }
+
+        // Poll /api/state until PC finishes toggling & verifying the UBCD260DN LCD (typically 4-6s)
+        long deadline = System.currentTimeMillis() + 20000L;
+        int consecErrors = 0;
+        while (System.currentTimeMillis() < deadline) {
+            try { Thread.sleep(650L); } catch (InterruptedException ignored) { break; }
+            JSONObject banks = fetchScannerBanksJson(baseUrl);
+            if (banks == null) {
+                if (++consecErrors >= 3) return "offline";
+                continue;
+            }
+            consecErrors = 0;
+            if (banks.optBoolean("busy", false)) {
+                continue;
+            }
+            String lastErr = banks.optString("lastErr", "").trim();
+            if (!lastErr.isEmpty()) {
+                return "err:" + lastErr;
+            }
+            JSONArray active = banks.optJSONArray("active");
+            StringBuilder joined = new StringBuilder();
+            boolean has6 = false, has7 = false, has8 = false, has9 = false, has0 = false;
+            int count = (active != null) ? active.length() : 0;
+            for (int i = 0; i < count; i++) {
+                String b = active.optString(i, "").trim();
+                joined.append(b);
+                if ("6".equals(b)) has6 = true;
+                else if ("7".equals(b)) has7 = true;
+                else if ("8".equals(b)) has8 = true;
+                else if ("9".equals(b)) has9 = true;
+                else if ("0".equals(b)) has0 = true;
+            }
+            if (count == 5 && has6 && has7 && has8 && has9 && has0) {
+                return "confirmed:" + joined.toString();
+            }
+            if (joined.length() > 0) {
+                return "mismatch:" + joined.toString();
+            }
+            return "err:LCD banks unreadable";
+        }
+        return "timeout";
     }
 
     private void finishExitFinal(final boolean shouldDisconnectTs, final long extraDelayMs) {
@@ -1637,11 +1695,25 @@ public class MainActivity extends Activity {
             } catch (Exception ignored) {}
         }
         if (shouldRevertAway) {
+            // Take the app off screen immediately while confirming the scanner LCD in the background!
+            try { moveTaskToBack(true); } catch (Exception ignored) {}
             Thread t = new Thread(() -> {
                 final String res = revertScannerToAwaySync(exitBase);
                 mainHandler.post(() -> {
-                    if ("reverted".equals(res)) {
-                        Toast.makeText(getApplicationContext(), "Scanner reverting to AWAY / REC (67890) ✓", Toast.LENGTH_LONG).show();
+                    if (res.startsWith("confirmed:")) {
+                        String banks = res.substring("confirmed:".length());
+                        Toast.makeText(getApplicationContext(), "Scanner confirmed AWAY / REC (" + banks + ") ✓", Toast.LENGTH_LONG).show();
+                        finishExitFinal(shouldDisconnectTs, 450L);
+                    } else if (res.startsWith("mismatch:")) {
+                        String banks = res.substring("mismatch:".length());
+                        Toast.makeText(getApplicationContext(), "Scanner banks now: " + banks + " (expected 67890)", Toast.LENGTH_LONG).show();
+                        finishExitFinal(shouldDisconnectTs, 450L);
+                    } else if (res.startsWith("err:")) {
+                        String err = res.substring("err:".length());
+                        Toast.makeText(getApplicationContext(), "Scanner revert failed: " + err, Toast.LENGTH_LONG).show();
+                        finishExitFinal(shouldDisconnectTs, 450L);
+                    } else if ("timeout".equals(res)) {
+                        Toast.makeText(getApplicationContext(), "Scanner revert timed out — check ProScan", Toast.LENGTH_LONG).show();
                         finishExitFinal(shouldDisconnectTs, 450L);
                     } else if ("offline".equals(res)) {
                         Toast.makeText(getApplicationContext(), "PC unreachable — scanner banks unchanged", Toast.LENGTH_SHORT).show();
@@ -1824,6 +1896,10 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (exitingApp) {
+            try { moveTaskToBack(true); } catch (Exception ignored) {}
+            return;
+        }
         isActivityResumed = true;
         applyImmersiveMode();
         if (waitingForTailscaleReturn || (isOfflineOverlayVisible && isVpnActive())) {
