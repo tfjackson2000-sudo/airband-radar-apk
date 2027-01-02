@@ -1539,8 +1539,8 @@ public class MainActivity extends Activity {
 
     private volatile boolean exitingApp = false;
 
-    private void revertScannerToAwaySync(String baseUrl) {
-        if (baseUrl == null || baseUrl.isEmpty()) return;
+    private String revertScannerToAwaySync(String baseUrl) {
+        if (baseUrl == null || baseUrl.isEmpty()) return "offline";
         HttpURLConnection stConn = null;
         try {
             stConn = (HttpURLConnection) new URL(baseUrl + "/api/state").openConnection();
@@ -1559,7 +1559,7 @@ public class MainActivity extends Activity {
                 JSONObject banks = st.optJSONObject("scannerBanks");
                 if (banks != null && (banks.optBoolean("busy", false) || !banks.optBoolean("bank1Only", false))) {
                     // Already switched away from Bank 1 Only (e.g. ProScan took over) — do not overwrite!
-                    return;
+                    return "skipped";
                 }
             }
         } catch (Exception ignored) {
@@ -1581,8 +1581,9 @@ public class MainActivity extends Activity {
                 os.write(body);
                 os.flush();
             }
-            conn.getResponseCode();
+            return (conn.getResponseCode() == 200) ? "reverted" : "offline";
         } catch (Exception ignored) {
+            return "offline";
         } finally {
             if (conn != null) {
                 try { conn.disconnect(); } catch (Exception ignored) {}
@@ -1590,9 +1591,12 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void finishExitFinal(final boolean shouldDisconnectTs) {
+    private void finishExitFinal(final boolean shouldDisconnectTs, final long extraDelayMs) {
         if (shouldDisconnectTs) {
             sendTailscaleDisconnectBroadcast();
+        }
+        long waitMs = Math.max(shouldDisconnectTs ? 350L : 0L, extraDelayMs);
+        if (waitMs > 0L) {
             mainHandler.postDelayed(() -> {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
                     finishAndRemoveTask();
@@ -1600,7 +1604,7 @@ public class MainActivity extends Activity {
                     finish();
                 }
                 System.exit(0);
-            }, 350L);
+            }, waitMs);
             return;
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
@@ -1634,14 +1638,24 @@ public class MainActivity extends Activity {
         }
         if (shouldRevertAway) {
             Thread t = new Thread(() -> {
-                revertScannerToAwaySync(exitBase);
-                mainHandler.post(() -> finishExitFinal(shouldDisconnectTs));
+                final String res = revertScannerToAwaySync(exitBase);
+                mainHandler.post(() -> {
+                    if ("reverted".equals(res)) {
+                        Toast.makeText(getApplicationContext(), "Scanner reverting to AWAY / REC (67890) ✓", Toast.LENGTH_LONG).show();
+                        finishExitFinal(shouldDisconnectTs, 450L);
+                    } else if ("offline".equals(res)) {
+                        Toast.makeText(getApplicationContext(), "PC unreachable — scanner banks unchanged", Toast.LENGTH_SHORT).show();
+                        finishExitFinal(shouldDisconnectTs, 450L);
+                    } else {
+                        finishExitFinal(shouldDisconnectTs, 0L);
+                    }
+                });
             }, "AirbandExitRevertAway");
             t.setDaemon(true);
             t.start();
             return;
         }
-        finishExitFinal(shouldDisconnectTs);
+        finishExitFinal(shouldDisconnectTs, 0L);
     }
 
     private boolean isTelevisionDevice() {
