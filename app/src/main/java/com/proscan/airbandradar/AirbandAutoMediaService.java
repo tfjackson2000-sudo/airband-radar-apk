@@ -31,6 +31,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.service.media.MediaBrowserService;
 import android.speech.tts.TextToSpeech;
+import android.view.KeyEvent;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -108,6 +109,7 @@ public class AirbandAutoMediaService extends MediaBrowserService {
     private volatile boolean usedTailscaleThisSession = false;
 
     private volatile boolean autoStreamWanted = false;
+    private volatile boolean userInteractedInAutoSession = false;
     private volatile int streamGeneration = 0;
     private volatile boolean playerPrepared = false;
     private MediaPlayer livePlayer = null;
@@ -153,6 +155,16 @@ public class AirbandAutoMediaService extends MediaBrowserService {
         final AirbandAutoMediaService inst = sInstance;
         if (inst == null || !inst.autoStreamWanted) return;
         inst.mainHandler.post(() -> inst.stopLiveStream(false));
+    }
+
+    public static void stopAllAudioFromExternal() {
+        final AirbandAutoMediaService inst = sInstance;
+        if (inst == null) return;
+        inst.mainHandler.post(() -> {
+            inst.stopCarTts();
+            inst.stopClipPlayback(false);
+            inst.stopLiveStream(true);
+        });
     }
 
     private final AudioManager.OnAudioFocusChangeListener focusListener = change -> {
@@ -223,7 +235,11 @@ public class AirbandAutoMediaService extends MediaBrowserService {
         session.setActive(true);
         setSessionToken(session.getSessionToken());
 
-        AudioKeepAliveService.setAutoStopCallback(() -> mainHandler.post(() -> stopLiveStream(true)));
+        AudioKeepAliveService.setAutoStopCallback(() -> mainHandler.post(() -> {
+            stopCarTts();
+            stopClipPlayback(false);
+            stopLiveStream(true);
+        }));
 
         initTts();
         registerNetworkCallback();
@@ -1404,24 +1420,65 @@ public class AirbandAutoMediaService extends MediaBrowserService {
 
     private final class AutoSessionCallback extends MediaSession.Callback {
         @Override
+        public boolean onMediaButtonEvent(Intent mediaButtonIntent) {
+            if (mediaButtonIntent != null) {
+                KeyEvent ke = mediaButtonIntent.getParcelableExtra(Intent.EXTRA_KEY_EVENT);
+                if (ke != null && ke.getAction() == KeyEvent.ACTION_DOWN && ke.getRepeatCount() == 0) {
+                    int code = ke.getKeyCode();
+                    // Pause / Stop MUST immediately silence stream, clips, and TTS
+                    if (code == KeyEvent.KEYCODE_MEDIA_PAUSE || code == KeyEvent.KEYCODE_MEDIA_STOP) {
+                        stopCarTts();
+                        stopClipPlayback(false);
+                        stopLiveStream(true);
+                        return true;
+                    }
+                    // Ignore unsolicited KEYCODE_MEDIA_PLAY sent automatically by car Bluetooth / AA on connect
+                    if (code == KeyEvent.KEYCODE_MEDIA_PLAY) {
+                        if (!autoStreamWanted) {
+                            return true;
+                        }
+                        return true;
+                    }
+                    if (code == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE || code == KeyEvent.KEYCODE_HEADSETHOOK) {
+                        if (autoStreamWanted || playingClip) {
+                            stopCarTts();
+                            stopClipPlayback(false);
+                            stopLiveStream(true);
+                        }
+                        return true;
+                    }
+                }
+            }
+            return super.onMediaButtonEvent(mediaButtonIntent);
+        }
+
+        @Override
         public void onPlay() {
+            // Never auto-start live audio when car Bluetooth or Android Auto fires an unsolicited onPlay() on connect!
+            if (!autoStreamWanted && !userInteractedInAutoSession) {
+                updateSessionDisplay("Swansea Airband Radar", "Tap Radar → Audio ON to start", false, "scan");
+                return;
+            }
             startLiveStream(false);
         }
 
         @Override
         public void onPause() {
+            stopCarTts();
             stopClipPlayback(false);
             stopLiveStream(true);
         }
 
         @Override
         public void onStop() {
+            stopCarTts();
             stopClipPlayback(false);
             stopLiveStream(true);
         }
 
         @Override
         public void onCustomAction(String action, Bundle extras) {
+            userInteractedInAutoSession = true;
             if (CUSTOM_BANK1.equals(action)) {
                 triggerBank1ToggleAsync();
             } else if (CUSTOM_TTS.equals(action)) {
@@ -1439,6 +1496,7 @@ public class AirbandAutoMediaService extends MediaBrowserService {
         @Override
         public void onPlayFromMediaId(String mediaId, Bundle extras) {
             if (mediaId == null) return;
+            userInteractedInAutoSession = true;
             if ("act:toggle_audio".equals(mediaId)) {
                 if (autoStreamWanted) stopLiveStream(true);
                 else startLiveStream(false);

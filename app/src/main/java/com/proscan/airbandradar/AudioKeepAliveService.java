@@ -71,11 +71,16 @@ public class AudioKeepAliveService extends Service {
             Runnable cb = sStopAudioCallback;
             if (cb != null) {
                 try { cb.run(); } catch (Exception ignored) {}
+            } else {
+                try { MainActivity.stopPhoneAudioFromAuto(); } catch (Exception ignored) {}
             }
             Runnable acb = sAutoStopCallback;
             if (acb != null) {
                 try { acb.run(); } catch (Exception ignored) {}
+            } else {
+                try { AirbandAutoMediaService.stopAllAudioFromExternal(); } catch (Exception ignored) {}
             }
+            stopForeground(true);
             stopSelf();
             return START_NOT_STICKY;
         }
@@ -120,7 +125,7 @@ public class AudioKeepAliveService extends Service {
                 .setContentIntent(openPi)
                 .setVisibility(Notification.VISIBILITY_PUBLIC)
                 .setOngoing(true)
-                .addAction(android.R.drawable.ic_media_pause, "Stop Audio", stopPi);
+                .addAction(android.R.drawable.ic_media_pause, "Pause / Stop", stopPi);
 
         return builder.build();
     }

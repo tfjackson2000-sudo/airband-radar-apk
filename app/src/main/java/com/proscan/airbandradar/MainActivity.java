@@ -144,16 +144,20 @@ public class MainActivity extends Activity {
 
     public static void stopPhoneAudioFromAuto() {
         final MainActivity inst = sActiveInstance;
-        if (inst == null || !sPhoneLiveAudioActive) return;
-        inst.mainHandler.post(() -> {
-            inst.bgAudioActive = false;
-            sPhoneLiveAudioActive = false;
-            if (inst.webView != null) {
-                try {
-                    inst.webView.evaluateJavascript("try{if(window.__stopAirbandAudioFromNotif)window.__stopAirbandAudioFromNotif();}catch(e){}", null);
-                } catch (Exception ignored) {}
-            }
-        });
+        if (inst == null) return;
+        inst.mainHandler.post(inst::stopPhoneAudioAndTtsFromExternal);
+    }
+
+    private void stopPhoneAudioAndTtsFromExternal() {
+        bgAudioActive = false;
+        sPhoneLiveAudioActive = false;
+        stopNativeTts();
+        abandonPhoneAudioFocus();
+        if (webView != null) {
+            try {
+                webView.evaluateJavascript("try{if(window.__stopAirbandAudioFromNotif)window.__stopAirbandAudioFromNotif();}catch(e){}", null);
+            } catch (Exception ignored) {}
+        }
     }
 
     @Override
@@ -177,14 +181,7 @@ public class MainActivity extends Activity {
                 requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 102);
             } catch (Exception ignored) {}
         }
-        AudioKeepAliveService.setStopAudioCallback(() -> mainHandler.post(() -> {
-            bgAudioActive = false;
-            if (webView != null) {
-                try {
-                    webView.evaluateJavascript("try{if(window.__stopAirbandAudioFromNotif)window.__stopAirbandAudioFromNotif();}catch(e){}", null);
-                } catch (Exception ignored) {}
-            }
-        }));
+        AudioKeepAliveService.setStopAudioCallback(() -> mainHandler.post(this::stopPhoneAudioAndTtsFromExternal));
 
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.parseColor("#050A12"));
@@ -1507,10 +1504,32 @@ public class MainActivity extends Activity {
             int code = event.getKeyCode();
             boolean splashUp = (splashOverlay != null && splashOverlay.getVisibility() == View.VISIBLE);
             if (!splashUp) {
-                if (code == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
-                        || code == KeyEvent.KEYCODE_MEDIA_PLAY
-                        || code == KeyEvent.KEYCODE_MEDIA_PAUSE) {
-                    dispatchJsRemoteKey("audio");
+                // Pause / Stop media keys MUST immediately stop playback & TTS (never toggle audio ON!)
+                if (code == KeyEvent.KEYCODE_MEDIA_PAUSE || code == KeyEvent.KEYCODE_MEDIA_STOP) {
+                    if (bgAudioActive || sPhoneLiveAudioActive) {
+                        stopPhoneAudioAndTtsFromExternal();
+                    } else {
+                        stopNativeTts();
+                    }
+                    return true;
+                }
+                // Never auto-start audio on unsolicited KEYCODE_MEDIA_PLAY from car Bluetooth / Android Auto!
+                if (code == KeyEvent.KEYCODE_MEDIA_PLAY) {
+                    if (isTelevisionDevice()) {
+                        dispatchJsRemoteKey("audio");
+                        return true;
+                    }
+                    // Ignore when not already playing so car Bluetooth connect never starts audio
+                    return true;
+                }
+                if (code == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) {
+                    if (isTelevisionDevice()) {
+                        dispatchJsRemoteKey("audio");
+                        return true;
+                    }
+                    if (bgAudioActive || sPhoneLiveAudioActive) {
+                        stopPhoneAudioAndTtsFromExternal();
+                    }
                     return true;
                 }
                 if (code == KeyEvent.KEYCODE_MENU) {
