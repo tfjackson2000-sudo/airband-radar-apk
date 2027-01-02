@@ -13,7 +13,6 @@ import android.graphics.Paint;
 import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.media.AudioAttributes;
-import android.media.AudioFocusRequest;
 import android.media.AudioManager;
 import android.media.MediaDescription;
 import android.media.MediaMetadata;
@@ -88,12 +87,7 @@ public class AirbandAutoMediaService extends MediaBrowserService {
 
     private MediaSession session;
     private SharedPreferences prefs;
-    private AudioManager audioManager;
-    private AudioFocusRequest focusRequest = null;
     private BroadcastReceiver noisyReceiver = null;
-    private volatile boolean hasAudioFocus = false;
-    private volatile boolean focusDucked = false;
-    private volatile boolean focusTransientLost = false;
     private ConnectivityManager connectivityManager = null;
     private ConnectivityManager.NetworkCallback networkCallback = null;
 
@@ -151,6 +145,11 @@ public class AirbandAutoMediaService extends MediaBrowserService {
         return sAutoStreaming;
     }
 
+    public static boolean isAnyAutoAudioActive() {
+        final AirbandAutoMediaService inst = sInstance;
+        return sAutoStreaming || (inst != null && (inst.autoStreamWanted || inst.playingClip));
+    }
+
     public static void stopAutoStreamIfPhoneActive() {
         final AirbandAutoMediaService inst = sInstance;
         if (inst == null || !inst.autoStreamWanted) return;
@@ -167,33 +166,28 @@ public class AirbandAutoMediaService extends MediaBrowserService {
         });
     }
 
-    private final AudioManager.OnAudioFocusChangeListener focusListener = change -> {
-        if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
-            focusDucked = true;
-            stopCarTts();
-            applyVolumeToPlayers();
-        } else if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
-            focusTransientLost = true;
-            focusDucked = false;
-            stopCarTts();
-            applyVolumeToPlayers();
-        } else if (change == AudioManager.AUDIOFOCUS_GAIN) {
-            hasAudioFocus = true;
-            focusDucked = false;
-            focusTransientLost = false;
-            applyVolumeToPlayers();
-            if (autoStreamWanted && livePlayer == null && !playingClip) {
-                startLiveStream(false);
+    public static void onSharedAppAudioFocusChange(final int change) {
+        final AirbandAutoMediaService inst = sInstance;
+        if (inst == null) return;
+        inst.mainHandler.post(() -> {
+            if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
+                inst.stopCarTts();
+                inst.applyVolumeToPlayers();
+            } else if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                inst.stopCarTts();
+                inst.applyVolumeToPlayers();
+            } else if (change == AudioManager.AUDIOFOCUS_GAIN) {
+                inst.applyVolumeToPlayers();
+                if (inst.autoStreamWanted && inst.livePlayer == null && !inst.playingClip) {
+                    inst.startLiveStream(false);
+                }
+            } else if (change == AudioManager.AUDIOFOCUS_LOSS) {
+                inst.stopCarTts();
+                inst.stopClipPlayback(false);
+                inst.stopLiveStream(true);
             }
-        } else if (change == AudioManager.AUDIOFOCUS_LOSS) {
-            hasAudioFocus = false;
-            focusDucked = false;
-            focusTransientLost = false;
-            stopCarTts();
-            stopClipPlayback(false);
-            stopLiveStream(true);
-        }
-    };
+        });
+    }
 
     private final Runnable prepareWatchdogTask = () -> {
         if (autoStreamWanted && !playerPrepared && !playingClip) {
@@ -227,7 +221,6 @@ public class AirbandAutoMediaService extends MediaBrowserService {
         super.onCreate();
         sInstance = this;
         prefs = getSharedPreferences("airband_radar_prefs", MODE_PRIVATE);
-        audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
 
         session = new MediaSession(this, "AirbandRadarAutoSession");
         session.setFlags(MediaSession.FLAG_HANDLES_MEDIA_BUTTONS | MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS);
@@ -374,7 +367,11 @@ public class AirbandAutoMediaService extends MediaBrowserService {
     }
 
     private void speakCarTts(final String text) {
-        if (!autoStreamWanted || !hasAudioFocus || focusTransientLost || focusDucked || playingClip) return;
+        if (!autoStreamWanted
+                || !MainActivity.hasSharedAudioFocus()
+                || MainActivity.isSharedFocusTransientLost()
+                || MainActivity.isSharedFocusDucked()
+                || playingClip) return;
         if (!prefs.getBoolean("tts_enabled", false)) return;
         if (tts == null || !ttsReady || text == null || text.trim().isEmpty()) return;
         try {
@@ -656,67 +653,7 @@ public class AirbandAutoMediaService extends MediaBrowserService {
         result.sendResult(new ArrayList<>());
     }
 
-    // ==================== LIVE STREAMING ENGINE (MEDIAPLAYER + AUDIO FOCUS) ====================
-
-    private int requestAudioFocusForStream() {
-        if (audioManager == null) {
-            hasAudioFocus = true;
-            return AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
-        }
-        try {
-            if (Build.VERSION.SDK_INT >= 26) {
-                if (focusRequest != null) {
-                    try { audioManager.abandonAudioFocusRequest(focusRequest); } catch (Exception ignored) {}
-                }
-                AudioAttributes attrs = new AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build();
-                focusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-                        .setAudioAttributes(attrs)
-                        .setWillPauseWhenDucked(false)
-                        .setAcceptsDelayedFocusGain(true)
-                        .setOnAudioFocusChangeListener(focusListener, mainHandler)
-                        .build();
-                int res = audioManager.requestAudioFocus(focusRequest);
-                if (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
-                    hasAudioFocus = true;
-                    focusDucked = false;
-                    focusTransientLost = false;
-                } else if (res == AudioManager.AUDIOFOCUS_REQUEST_DELAYED) {
-                    hasAudioFocus = false;
-                    focusTransientLost = true;
-                } else {
-                    hasAudioFocus = false;
-                }
-                return res;
-            } else {
-                int res = audioManager.requestAudioFocus(focusListener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN);
-                hasAudioFocus = (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED);
-                focusDucked = false;
-                focusTransientLost = false;
-                return res;
-            }
-        } catch (Exception ignored) {
-            hasAudioFocus = true;
-            return AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
-        }
-    }
-
-    private void abandonAudioFocus() {
-        hasAudioFocus = false;
-        focusDucked = false;
-        focusTransientLost = false;
-        if (audioManager == null) return;
-        try {
-            if (Build.VERSION.SDK_INT >= 26 && focusRequest != null) {
-                audioManager.abandonAudioFocusRequest(focusRequest);
-                focusRequest = null;
-            } else {
-                audioManager.abandonAudioFocus(focusListener);
-            }
-        } catch (Exception ignored) {}
-    }
+    // ==================== LIVE STREAMING ENGINE (MEDIAPLAYER + SHARED AUDIO FOCUS) ====================
 
     private void setLiveVolume(float vol) {
         MediaPlayer mp = livePlayer;
@@ -726,23 +663,25 @@ public class AirbandAutoMediaService extends MediaBrowserService {
     }
 
     private void applyVolumeToPlayers() {
-        float liveVol = (!hasAudioFocus || focusTransientLost || playingClip)
-                ? 0.0f
-                : (focusDucked ? 0.18f : 1.0f);
+        boolean muted = !MainActivity.hasSharedAudioFocus() || MainActivity.isSharedFocusTransientLost();
+        boolean ducked = MainActivity.isSharedFocusDucked();
+        float liveVol = (muted || playingClip) ? 0.0f : (ducked ? 0.18f : 1.0f);
         setLiveVolume(liveVol);
         MediaPlayer cp = clipPlayer;
         if (cp != null) {
-            float clipVol = (!hasAudioFocus || focusTransientLost)
-                    ? 0.0f
-                    : (focusDucked ? 0.18f : 1.0f);
+            float clipVol = muted ? 0.0f : (ducked ? 0.18f : 1.0f);
             try { cp.setVolume(clipVol, clipVol); } catch (Exception ignored) {}
         }
     }
 
     private void startLiveStream(final boolean forceReprobe) {
         stopClipPlayback(false);
+        autoStreamWanted = true;
+        sAutoStreaming = true;
+        playerPrepared = false;
+        final int gen = ++streamGeneration;
         MainActivity.stopPhoneAudioFromAuto();
-        int focusRes = requestAudioFocusForStream();
+        int focusRes = MainActivity.requestSharedAppAudioFocus(getApplicationContext());
         if (focusRes == AudioManager.AUDIOFOCUS_REQUEST_FAILED) {
             autoStreamWanted = false;
             sAutoStreaming = false;
@@ -750,10 +689,6 @@ public class AirbandAutoMediaService extends MediaBrowserService {
             notifyChildrenChanged(TAB_RADAR);
             return;
         }
-        autoStreamWanted = true;
-        sAutoStreaming = true;
-        playerPrepared = false;
-        final int gen = ++streamGeneration;
         if (focusRes == AudioManager.AUDIOFOCUS_REQUEST_DELAYED) {
             updateSessionDisplay("Waiting for Audio...", "Will resume automatically", false, "scan");
             notifyChildrenChanged(TAB_RADAR);
@@ -880,7 +815,7 @@ public class AirbandAutoMediaService extends MediaBrowserService {
         stopCarTts();
         stopStatePoller();
         releaseLivePlayerOnly();
-        abandonAudioFocus();
+        MainActivity.abandonSharedAppAudioFocusIfIdle();
         if (!MainActivity.isPhoneLiveAudioActive()) {
             AudioKeepAliveService.stopServiceSafely(getApplicationContext());
         }
@@ -1198,9 +1133,12 @@ public class AirbandAutoMediaService extends MediaBrowserService {
             return;
         }
         stopClipPlayback(false);
-        int focusRes = requestAudioFocusForStream();
-        if (focusRes != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) return;
         playingClip = true;
+        int focusRes = MainActivity.requestSharedAppAudioFocus(getApplicationContext());
+        if (focusRes != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+            playingClip = false;
+            return;
+        }
         stopCarTts();
         applyVolumeToPlayers();
         updateSessionDisplay(clip.title, "Replaying Call Clip...", true, "rx");
@@ -1250,7 +1188,7 @@ public class AirbandAutoMediaService extends MediaBrowserService {
             if (autoStreamWanted) {
                 updateSessionDisplay("Airband Radar • Live", "Live via " + cachedMode, true, "scan");
             } else {
-                abandonAudioFocus();
+                MainActivity.abandonSharedAppAudioFocusIfIdle();
             }
         }
     }

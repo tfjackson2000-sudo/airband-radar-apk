@@ -106,11 +106,7 @@ public class MainActivity extends Activity {
     private volatile String activeMode = "LOCAL";
     private volatile boolean bgAudioActive = false;
     private volatile boolean isActivityResumed = false;
-    private volatile boolean hasAudioFocus = false;
-    private volatile boolean focusDucked = false;
-    private volatile boolean focusTransientLost = false;
     private AudioManager audioManager = null;
-    private AudioFocusRequest phoneFocusRequest = null;
     private BroadcastReceiver noisyReceiver = null;
     private volatile boolean waitingForTailscaleReturn = false;
     private volatile boolean usedTailscaleThisSession = false;
@@ -155,7 +151,7 @@ public class MainActivity extends Activity {
         bgAudioActive = false;
         sPhoneLiveAudioActive = false;
         stopNativeTts();
-        abandonPhoneAudioFocus();
+        abandonSharedAppAudioFocusIfIdle();
         if (webView != null) {
             try {
                 webView.evaluateJavascript("try{if(window.__stopAirbandAudioFromNotif)window.__stopAirbandAudioFromNotif();}catch(e){}", null);
@@ -299,89 +295,154 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) {}
     }
 
-    private final AudioManager.OnAudioFocusChangeListener phoneFocusListener = change -> {
+    // ==================== SINGLE SHARED APP-WIDE AUDIO FOCUS MANAGER ====================
+    // Using one static AudioFocusRequest + OnAudioFocusChangeListener across MainActivity,
+    // AirbandAutoMediaService, and TTS guarantees internal components NEVER steal focus from each other!
+    private static AudioManager sSharedAudioManager = null;
+    private static AudioFocusRequest sSharedAudioFocusReq = null;
+    private static final Handler sSharedFocusHandler = new Handler(Looper.getMainLooper());
+    private static volatile boolean sSharedHasFocus = false;
+    private static volatile boolean sSharedFocusDucked = false;
+    private static volatile boolean sSharedFocusTransientLost = false;
+    private static volatile long sLastPhoneAudioStartMs = 0L;
+    private static volatile Context sSharedAppCtx = null;
+
+    private static final AudioManager.OnAudioFocusChangeListener sSharedAudioFocusListener = change -> {
         if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
-            focusDucked = true;
-            stopNativeTts();
-            dispatchWebAudioFocusState("duck");
+            sSharedFocusDucked = true;
+            MainActivity inst = sActiveInstance;
+            if (inst != null) {
+                inst.stopNativeTts();
+                inst.dispatchWebAudioFocusState("duck");
+            }
+            AirbandAutoMediaService.onSharedAppAudioFocusChange(change);
         } else if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
-            focusTransientLost = true;
-            focusDucked = false;
-            stopNativeTts();
-            dispatchWebAudioFocusState("mute");
+            sSharedFocusTransientLost = true;
+            sSharedFocusDucked = false;
+            MainActivity inst = sActiveInstance;
+            if (inst != null) {
+                inst.stopNativeTts();
+                inst.dispatchWebAudioFocusState("mute");
+            }
+            AirbandAutoMediaService.onSharedAppAudioFocusChange(change);
         } else if (change == AudioManager.AUDIOFOCUS_GAIN) {
-            hasAudioFocus = true;
-            focusDucked = false;
-            focusTransientLost = false;
-            dispatchWebAudioFocusState("normal");
-            ensureWebViewAudioAlive();
+            sSharedHasFocus = true;
+            sSharedFocusDucked = false;
+            sSharedFocusTransientLost = false;
+            MainActivity inst = sActiveInstance;
+            if (inst != null) {
+                inst.dispatchWebAudioFocusState("normal");
+                inst.ensureWebViewAudioAlive();
+            }
+            AirbandAutoMediaService.onSharedAppAudioFocusChange(change);
         } else if (change == AudioManager.AUDIOFOCUS_LOSS) {
-            hasAudioFocus = false;
-            focusDucked = false;
-            focusTransientLost = false;
-            stopNativeTts();
-            abandonPhoneAudioFocus();
-            dispatchWebAudioFocusLost();
+            // Guard against Chromium WebView's own AudioContext grabbing internal focus right after live PCM starts
+            if (sPhoneLiveAudioActive
+                    && !AirbandAutoMediaService.isAnyAutoAudioActive()
+                    && (System.currentTimeMillis() - sLastPhoneAudioStartMs) < 2800L) {
+                sSharedHasFocus = true;
+                sSharedFocusDucked = false;
+                sSharedFocusTransientLost = false;
+                sSharedFocusHandler.postDelayed(() -> {
+                    if (sPhoneLiveAudioActive && !AirbandAutoMediaService.isAnyAutoAudioActive()) {
+                        requestSharedAppAudioFocus(sSharedAppCtx);
+                    }
+                }, 700L);
+                return;
+            }
+            sSharedHasFocus = false;
+            sSharedFocusDucked = false;
+            sSharedFocusTransientLost = false;
+            MainActivity inst = sActiveInstance;
+            if (inst != null) {
+                inst.stopNativeTts();
+                inst.dispatchWebAudioFocusLost();
+            }
+            AirbandAutoMediaService.onSharedAppAudioFocusChange(change);
+            abandonSharedAppAudioFocusForce();
         }
     };
 
-    private boolean requestPhoneAudioFocus() {
-        if (audioManager == null) return true;
+    public static boolean hasSharedAudioFocus() {
+        return sSharedHasFocus;
+    }
+
+    public static boolean isSharedFocusDucked() {
+        return sSharedFocusDucked;
+    }
+
+    public static boolean isSharedFocusTransientLost() {
+        return sSharedFocusTransientLost;
+    }
+
+    public static synchronized int requestSharedAppAudioFocus(Context ctx) {
         try {
-            if (Build.VERSION.SDK_INT >= 26) {
-                if (phoneFocusRequest != null) {
-                    try { audioManager.abandonAudioFocusRequest(phoneFocusRequest); } catch (Exception ignored) {}
+            if (ctx != null) {
+                sSharedAppCtx = ctx.getApplicationContext();
+                if (sSharedAudioManager == null) {
+                    sSharedAudioManager = (AudioManager) sSharedAppCtx.getSystemService(Context.AUDIO_SERVICE);
                 }
-                AudioAttributes attrs = new AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build();
-                phoneFocusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-                        .setAudioAttributes(attrs)
-                        .setWillPauseWhenDucked(false)
-                        .setAcceptsDelayedFocusGain(true)
-                        .setOnAudioFocusChangeListener(phoneFocusListener, mainHandler)
-                        .build();
-                int res = audioManager.requestAudioFocus(phoneFocusRequest);
-                if (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
-                    hasAudioFocus = true;
-                    focusDucked = false;
-                    focusTransientLost = false;
-                    return true;
-                }
-                if (res == AudioManager.AUDIOFOCUS_REQUEST_DELAYED) {
-                    hasAudioFocus = false;
-                    focusTransientLost = true;
-                    dispatchWebAudioFocusState("mute");
-                    return true;
-                }
-                hasAudioFocus = false;
-                return false;
-            } else {
-                int res = audioManager.requestAudioFocus(phoneFocusListener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN);
-                hasAudioFocus = (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED);
-                focusDucked = false;
-                focusTransientLost = false;
-                return hasAudioFocus;
             }
+            if (sSharedAudioManager == null) {
+                sSharedHasFocus = true;
+                return AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+            }
+            int res;
+            if (Build.VERSION.SDK_INT >= 26) {
+                if (sSharedAudioFocusReq == null) {
+                    AudioAttributes attrs = new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .build();
+                    sSharedAudioFocusReq = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                            .setAudioAttributes(attrs)
+                            .setWillPauseWhenDucked(false)
+                            .setAcceptsDelayedFocusGain(true)
+                            .setOnAudioFocusChangeListener(sSharedAudioFocusListener, sSharedFocusHandler)
+                            .build();
+                }
+                res = sSharedAudioManager.requestAudioFocus(sSharedAudioFocusReq);
+            } else {
+                res = sSharedAudioManager.requestAudioFocus(
+                        sSharedAudioFocusListener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN);
+            }
+            if (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                sSharedHasFocus = true;
+                sSharedFocusDucked = false;
+                sSharedFocusTransientLost = false;
+            } else if (res == AudioManager.AUDIOFOCUS_REQUEST_DELAYED) {
+                sSharedHasFocus = false;
+                sSharedFocusTransientLost = true;
+            } else {
+                sSharedHasFocus = false;
+            }
+            return res;
         } catch (Exception ignored) {
-            return true;
+            sSharedHasFocus = true;
+            return AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
         }
     }
 
-    private void abandonPhoneAudioFocus() {
-        hasAudioFocus = false;
-        focusDucked = false;
-        focusTransientLost = false;
-        if (audioManager == null) return;
+    public static synchronized void abandonSharedAppAudioFocusForce() {
+        sSharedHasFocus = false;
+        sSharedFocusDucked = false;
+        sSharedFocusTransientLost = false;
         try {
-            if (Build.VERSION.SDK_INT >= 26 && phoneFocusRequest != null) {
-                audioManager.abandonAudioFocusRequest(phoneFocusRequest);
-                phoneFocusRequest = null;
-            } else {
-                audioManager.abandonAudioFocus(phoneFocusListener);
+            if (sSharedAudioManager != null) {
+                if (Build.VERSION.SDK_INT >= 26 && sSharedAudioFocusReq != null) {
+                    sSharedAudioManager.abandonAudioFocusRequest(sSharedAudioFocusReq);
+                } else {
+                    sSharedAudioManager.abandonAudioFocus(sSharedAudioFocusListener);
+                }
             }
         } catch (Exception ignored) {}
+    }
+
+    public static synchronized void abandonSharedAppAudioFocusIfIdle() {
+        boolean anyActive = sPhoneLiveAudioActive || AirbandAutoMediaService.isAnyAutoAudioActive();
+        if (!anyActive) {
+            abandonSharedAppAudioFocusForce();
+        }
     }
 
     private void dispatchWebAudioFocusState(final String mode) {
@@ -401,7 +462,7 @@ public class MainActivity extends Activity {
         mainHandler.post(() -> {
             bgAudioActive = false;
             sPhoneLiveAudioActive = false;
-            if (!AirbandAutoMediaService.isAutoStreamingStatic()) {
+            if (!AirbandAutoMediaService.isAnyAutoAudioActive()) {
                 AudioKeepAliveService.stopServiceSafely(this);
             }
             if (webView != null) {
@@ -423,8 +484,8 @@ public class MainActivity extends Activity {
                     if (intent != null && AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(intent.getAction())) {
                         if (bgAudioActive) {
                             stopNativeTts();
-                            abandonPhoneAudioFocus();
                             dispatchWebAudioFocusLost();
+                            abandonSharedAppAudioFocusIfIdle();
                         }
                     }
                 }
@@ -443,9 +504,9 @@ public class MainActivity extends Activity {
         final String clean = rawText.trim();
         if (clean.isEmpty()) return;
         if (!force) {
-            if (focusTransientLost || focusDucked) return;
+            if (sSharedFocusTransientLost || sSharedFocusDucked) return;
             if (bgAudioActive) {
-                if (!hasAudioFocus) return;
+                if (!sSharedHasFocus) return;
             } else {
                 // If live audio is OFF, only allow TTS when app is visible AND no other audio/radio app is active
                 if (!isActivityResumed) return;
@@ -1437,14 +1498,16 @@ public class MainActivity extends Activity {
 
     private void setBgServiceRunning(final boolean enable) {
         if (enable) {
+            sLastPhoneAudioStartMs = System.currentTimeMillis();
+            bgAudioActive = true;
+            sPhoneLiveAudioActive = true;
             AirbandAutoMediaService.stopAutoStreamIfPhoneActive();
-            if (!requestPhoneAudioFocus()) {
+            int res = requestSharedAppAudioFocus(this);
+            if (res == AudioManager.AUDIOFOCUS_REQUEST_FAILED) {
                 dispatchWebAudioFocusLost();
                 return;
             }
-            bgAudioActive = true;
-            sPhoneLiveAudioActive = true;
-            dispatchWebAudioFocusState(focusTransientLost ? "mute" : (focusDucked ? "duck" : "normal"));
+            dispatchWebAudioFocusState(sSharedFocusTransientLost ? "mute" : (sSharedFocusDucked ? "duck" : "normal"));
             AudioKeepAliveService.updateNotificationState(
                     this,
                     "Airband Radar • Live Audio (" + activeMode + ")",
@@ -1455,8 +1518,8 @@ public class MainActivity extends Activity {
             bgAudioActive = false;
             sPhoneLiveAudioActive = false;
             stopNativeTts();
-            abandonPhoneAudioFocus();
-            if (!AirbandAutoMediaService.isAutoStreamingStatic()) {
+            abandonSharedAppAudioFocusIfIdle();
+            if (!AirbandAutoMediaService.isAnyAutoAudioActive()) {
                 AudioKeepAliveService.stopServiceSafely(this);
             }
         }
@@ -1698,7 +1761,7 @@ public class MainActivity extends Activity {
             }
         } catch (Exception ignored) {}
         setBgServiceRunning(false);
-        abandonPhoneAudioFocus();
+        abandonSharedAppAudioFocusIfIdle();
         AudioKeepAliveService.setStopAudioCallback(null);
         try { executor.shutdownNow(); } catch (Exception ignored) {}
         try { if (tts != null) { tts.stop(); tts.shutdown(); tts = null; } } catch (Exception ignored) {}
