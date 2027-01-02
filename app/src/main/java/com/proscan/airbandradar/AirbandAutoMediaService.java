@@ -9,7 +9,9 @@ import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.DashPathEffect;
 import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.media.AudioAttributes;
@@ -43,8 +45,10 @@ import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -66,6 +70,9 @@ public class AirbandAutoMediaService extends MediaBrowserService {
 
     private static final String DEFAULT_LOCAL_URL = "http://192.168.1.31:5080";
     private static final String DEFAULT_TAILSCALE_URL = "http://100.85.223.120:5080";
+    private static final double HOME_LAT = 51.6214;
+    private static final double HOME_LON = -3.9436;
+    private static final double RADAR_RANGE_NM = 100.0;
 
     private static final String ROOT_ID = "__AIRBAND_AUTO_ROOT__";
     private static final String TAB_RADAR = "__TAB_RADAR__";
@@ -139,7 +146,34 @@ public class AirbandAutoMediaService extends MediaBrowserService {
         }
     }
 
+    private static final class RadarDot {
+        final String hex;
+        final String callsign;
+        final double lat;
+        final double lon;
+        final int track;
+        final int alt;
+        final boolean matched;
+        final boolean cand;
+        RadarDot(String hex, String callsign, double lat, double lon, int track, int alt, boolean matched, boolean cand) {
+            this.hex = hex;
+            this.callsign = callsign;
+            this.lat = lat;
+            this.lon = lon;
+            this.track = track;
+            this.alt = alt;
+            this.matched = matched;
+            this.cand = cand;
+        }
+    }
+
     private final List<CallClip> cachedCalls = new ArrayList<>();
+    private final Object radarSnapLock = new Object();
+    private List<RadarDot> radarDots = new ArrayList<>();
+    private double radarSectorLat = 0.0;
+    private double radarSectorLon = 0.0;
+    private double radarSectorRadNm = 0.0;
+    private volatile String radarFrameSig = "0";
 
     public static boolean isAutoStreamingStatic() {
         return sAutoStreaming;
@@ -894,6 +928,64 @@ public class AirbandAutoMediaService extends MediaBrowserService {
             isRecentCall = isLive || (callTs > 0 && (nowSec - callTs) <= 10.0);
         }
 
+        // Capture live mini-radar aircraft snapshot for the 512x512 Android Auto artwork
+        String activeMatchedHex = "";
+        Set<String> activeCandHexes = new HashSet<>();
+        double secLat = 0.0, secLon = 0.0, secRad = 0.0;
+        if (isRecentCall && ac != null) {
+            JSONObject mObj = ac.optJSONObject("matched");
+            if (mObj != null) activeMatchedHex = mObj.optString("hex", "").trim().toLowerCase(Locale.ROOT);
+            JSONArray cArr = ac.optJSONArray("candidates");
+            if (cArr != null) {
+                for (int i = 0; i < cArr.length(); i++) {
+                    JSONObject co = cArr.optJSONObject(i);
+                    if (co != null) {
+                        String chx = co.optString("hex", "").trim().toLowerCase(Locale.ROOT);
+                        if (!chx.isEmpty()) activeCandHexes.add(chx);
+                    }
+                }
+            }
+            JSONObject secObj = ac.optJSONObject("sector");
+            if (secObj != null) {
+                secLat = secObj.optDouble("lat", 0.0);
+                secLon = secObj.optDouble("lon", 0.0);
+                secRad = secObj.optDouble("rad", 0.0);
+            }
+        }
+        List<RadarDot> snapDots = new ArrayList<>();
+        StringBuilder sigSb = new StringBuilder();
+        sigSb.append(trackedAircraftCount).append('|').append(activeMatchedHex).append('|');
+        if (acArr != null) {
+            int maxDots = Math.min(120, acArr.length());
+            for (int i = 0; i < maxDots; i++) {
+                JSONObject a = acArr.optJSONObject(i);
+                if (a == null || !a.has("lat") || !a.has("lon")) continue;
+                double lat = a.optDouble("lat", 0.0);
+                double lon = a.optDouble("lon", 0.0);
+                String hx = a.optString("hex", "").trim().toLowerCase(Locale.ROOT);
+                boolean isM = !activeMatchedHex.isEmpty() && activeMatchedHex.equals(hx);
+                boolean isC = !isM && activeCandHexes.contains(hx);
+                double distH = a.optDouble("distHome", 999.0);
+                if (!isM && !isC && distH > RADAR_RANGE_NM * 1.15) continue;
+                String cs = a.optString("callsign", "").trim();
+                int trk = a.optInt("track", 0);
+                int alt = a.optInt("alt", 0);
+                snapDots.add(new RadarDot(hx, cs, lat, lon, trk, alt, isM, isC));
+                if (isM) {
+                    sigSb.append(Math.round(lat * 50)).append(',').append(Math.round(lon * 50));
+                }
+            }
+        }
+        // Throttle non-matched scope redraws to once every ~3s so Android Auto artwork stays smooth
+        sigSb.append('|').append(System.currentTimeMillis() / 3000L);
+        synchronized (radarSnapLock) {
+            radarDots = snapDots;
+            radarSectorLat = secLat;
+            radarSectorLon = secLon;
+            radarSectorRadNm = secRad;
+            radarFrameSig = sigSb.toString();
+        }
+
         if (isRecentCall && ac != null) {
             String chName = ac.optString("name", "").trim();
             String freq = ac.optString("freq", "").trim();
@@ -906,8 +998,8 @@ public class AirbandAutoMediaService extends MediaBrowserService {
                 String cs = matched.optString("callsign", "").trim();
                 String routeStr = formatShortRoute(matched.optJSONObject("route"));
                 int altFt = matched.optInt("alt", 0);
-                double distNm = matched.optDouble("distNm", -1);
-                int conf = ac.optInt("confidence", 0);
+                double distNm = matched.has("distHome") ? matched.optDouble("distHome", -1) : matched.optDouble("distNm", -1);
+                int conf = matched.optInt("confidence", ac.optInt("confidence", 0));
 
                 title = !cs.isEmpty() ? (routeStr.isEmpty() ? cs : (cs + " • " + routeStr)) : (!chName.isEmpty() ? chName : "Airband RX");
                 if (!chName.isEmpty()) sub.append(chName);
@@ -961,7 +1053,7 @@ public class AirbandAutoMediaService extends MediaBrowserService {
 
     private String formatShortRoute(JSONObject rt) {
         if (rt == null) return "";
-        String o = rt.optString("originCode", "").trim();
+        String o = rt.optString("origCode", rt.optString("originCode", "")).trim();
         String d = rt.optString("destCode", "").trim();
         if (!o.isEmpty() && !d.isEmpty()) return o + "→" + d;
         return "";
@@ -1103,7 +1195,7 @@ public class AirbandAutoMediaService extends MediaBrowserService {
                     String type = a.optString("type", "").trim();
                     String rt = formatShortRoute(a.optJSONObject("route"));
                     int alt = a.optInt("alt", 0);
-                    double dist = a.optDouble("distNm", -1);
+                    double dist = a.has("distHome") ? a.optDouble("distHome", -1) : a.optDouble("distNm", -1);
                     String title = cs + (!rt.isEmpty() ? (" • " + rt) : "") + (!type.isEmpty() ? (" (" + type + ")") : "");
                     StringBuilder sub = new StringBuilder();
                     if (alt > 0) sub.append("FL").append(Math.round(alt / 100.0));
@@ -1193,24 +1285,50 @@ public class AirbandAutoMediaService extends MediaBrowserService {
         }
     }
 
-    // ==================== DYNAMIC 512x512 CAR RADAR ARTWORK ====================
+    // ==================== DYNAMIC 512x512 LIVE CAR RADAR SCOPE ARTWORK ====================
+
+    private float[] projectToScope(double lat, double lon, float cx, float cy, float scopeR) {
+        double cosLat = Math.cos(Math.toRadians(HOME_LAT));
+        double dxNm = (lon - HOME_LON) * 60.0 * cosLat;
+        double dyNm = -(lat - HOME_LAT) * 60.0;
+        double scale = scopeR / RADAR_RANGE_NM;
+        return new float[]{(float) (cx + dxNm * scale), (float) (cy + dyNm * scale)};
+    }
+
+    private void drawPlaneMarker(Canvas c, Paint p, float x, float y, int trackDeg, float sz, int color) {
+        c.save();
+        c.translate(x, y);
+        c.rotate(trackDeg);
+        Path tri = new Path();
+        tri.moveTo(0, -sz);
+        tri.lineTo(sz * 0.72f, sz * 0.85f);
+        tri.lineTo(0, sz * 0.42f);
+        tri.lineTo(-sz * 0.72f, sz * 0.85f);
+        tri.close();
+        p.setStyle(Paint.Style.FILL);
+        p.setColor(color);
+        c.drawPath(tri, p);
+        c.restore();
+    }
 
     private Bitmap getOrRenderRadarArt(String title, String subtitle, String mode) {
-        String key = mode + "|" + title + "|" + subtitle + "|" + bank1OnlyActive + "|" + cachedMode;
+        boolean isScopeMode = "scan".equals(mode) || "rx".equals(mode);
+        String key = mode + "|" + title + "|" + subtitle + "|" + bank1OnlyActive + "|" + cachedMode
+                + (isScopeMode ? ("|" + radarFrameSig) : "");
         if (cachedArt != null && key.equals(lastArtKey)) return cachedArt;
         lastArtKey = key;
 
-        int bgCol = Color.parseColor("#06101D");
+        int bgCol = Color.parseColor("#050D18");
         int borderCol = Color.parseColor("#38BDF8");
         int pillBg = Color.parseColor("#0C2A45");
         int accentCol = Color.parseColor("#38BDF8");
-        String badgeText = "◉ AIRBAND RADAR";
+        String badgeText = "◉ RADAR";
         if ("rx".equals(mode)) {
-            bgCol = Color.parseColor("#041C13");
+            bgCol = Color.parseColor("#041610");
             borderCol = Color.parseColor("#10B981");
             pillBg = Color.parseColor("#064E3B");
             accentCol = Color.parseColor("#34D399");
-            badgeText = "● LIVE AIRBAND RX";
+            badgeText = "● LIVE RX";
         } else if ("bank".equals(mode)) {
             bgCol = Color.parseColor("#0E1128");
             borderCol = Color.parseColor("#818CF8");
@@ -1230,79 +1348,224 @@ public class AirbandAutoMediaService extends MediaBrowserService {
         Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
 
         c.drawColor(bgCol);
-        // Subtle radar range rings in background
         p.setStyle(Paint.Style.STROKE);
-        p.setStrokeWidth(2.5f);
-        p.setColor(Color.argb(38, Color.red(accentCol), Color.green(accentCol), Color.blue(accentCol)));
-        c.drawCircle(256, 260, 170, p);
-        c.drawCircle(256, 260, 110, p);
-
-        p.setStrokeWidth(10f);
+        p.setStrokeWidth(8f);
         p.setColor(borderCol);
-        c.drawRoundRect(new RectF(16, 16, 496, 496), 36, 36, p);
+        c.drawRoundRect(new RectF(10, 10, 502, 502), 30, 30, p);
 
-        // Top badge pill
+        if (isScopeMode) {
+            // --- Top Compact Header Bar ---
+            p.setStyle(Paint.Style.FILL);
+            p.setColor(pillBg);
+            c.drawRoundRect(new RectF(26, 24, 212, 68), 22, 22, p);
+            p.setColor(accentCol);
+            p.setTextAlign(Paint.Align.CENTER);
+            p.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+            p.setTextSize(23f);
+            c.drawText(badgeText, 119, 54, p);
+
+            p.setColor(Color.parseColor("#94A3B8"));
+            p.setTextAlign(Paint.Align.RIGHT);
+            p.setTextSize(21f);
+            String topRight = trackedAircraftCount + " AC • " + (bank1OnlyActive ? "B1" : cachedMode);
+            c.drawText(topRight, 484, 54, p);
+
+            // --- Live Mini Radar Scope (centered at 256, 244; R = 156px = 100 nm) ---
+            final float cx = 256f, cy = 244f, scopeR = 156f;
+            p.setStyle(Paint.Style.FILL);
+            p.setColor(Color.parseColor("#071525"));
+            c.drawCircle(cx, cy, scopeR, p);
+
+            // Crosshairs (N/S & E/W)
+            p.setStyle(Paint.Style.STROKE);
+            p.setStrokeWidth(1.8f);
+            p.setColor(Color.argb(45, 56, 189, 248));
+            c.drawLine(cx - scopeR, cy, cx + scopeR, cy, p);
+            c.drawLine(cx, cy - scopeR, cx, cy + scopeR, p);
+
+            // 50 nm & 100 nm range rings
+            p.setStrokeWidth(2.2f);
+            p.setColor(Color.argb(75, 56, 189, 248));
+            c.drawCircle(cx, cy, scopeR * 0.5f, p);
+            p.setStrokeWidth(3f);
+            p.setColor(Color.argb(135, Color.red(accentCol), Color.green(accentCol), Color.blue(accentCol)));
+            c.drawCircle(cx, cy, scopeR, p);
+
+            // Range ring & compass labels
+            p.setStyle(Paint.Style.FILL);
+            p.setTextAlign(Paint.Align.CENTER);
+            p.setTypeface(Typeface.create(Typeface.MONOSPACE, Typeface.BOLD));
+            p.setTextSize(15f);
+            p.setColor(Color.parseColor("#64748B"));
+            c.drawText("N", cx, cy - scopeR + 18, p);
+            c.drawText("50", cx + scopeR * 0.5f - 14, cy - 5, p);
+            c.drawText("100", cx + scopeR - 18, cy - 5, p);
+
+            // Clip aircraft & sector overlays cleanly to the radar scope circle
+            c.save();
+            Path scopeClip = new Path();
+            scopeClip.addCircle(cx, cy, scopeR - 2f, Path.Direction.CW);
+            c.clipPath(scopeClip);
+
+            List<RadarDot> dotsCopy;
+            double sLat, sLon, sRad;
+            synchronized (radarSnapLock) {
+                dotsCopy = new ArrayList<>(radarDots);
+                sLat = radarSectorLat;
+                sLon = radarSectorLon;
+                sRad = radarSectorRadNm;
+            }
+
+            // Active ATC sector circle (if receiving)
+            if (sRad > 0.0 && (sLat != 0.0 || sLon != 0.0)) {
+                float[] sPt = projectToScope(sLat, sLon, cx, cy, scopeR);
+                float sPx = (float) (sRad * (scopeR / RADAR_RANGE_NM));
+                p.setStyle(Paint.Style.FILL);
+                p.setColor(Color.argb(28, 16, 185, 129));
+                c.drawCircle(sPt[0], sPt[1], sPx, p);
+                p.setStyle(Paint.Style.STROKE);
+                p.setStrokeWidth(2.2f);
+                p.setColor(Color.argb(120, 52, 211, 153));
+                p.setPathEffect(new DashPathEffect(new float[]{8f, 6f}, 0f));
+                c.drawCircle(sPt[0], sPt[1], sPx, p);
+                p.setPathEffect(null);
+            }
+
+            // Nearby airport reference markers (CWL, BRS, EXT)
+            double[][] refs = {
+                    {51.3967, -3.3433}, // CWL
+                    {51.3827, -2.7191}, // BRS
+                    {50.7344, -3.4139}  // EXT
+            };
+            String[] refNames = {"CWL", "BRS", "EXT"};
+            p.setTextSize(14f);
+            p.setTextAlign(Paint.Align.LEFT);
+            for (int i = 0; i < refs.length; i++) {
+                float[] rp = projectToScope(refs[i][0], refs[i][1], cx, cy, scopeR);
+                p.setStyle(Paint.Style.FILL);
+                p.setColor(Color.parseColor("#475569"));
+                c.drawCircle(rp[0], rp[1], 3.5f, p);
+                p.setColor(Color.parseColor("#64748B"));
+                c.drawText(refNames[i], rp[0] + 6, rp[1] + 5, p);
+            }
+
+            // Draw normal aircraft first, then candidates, then matched plane on top
+            RadarDot matchedDot = null;
+            for (RadarDot d : dotsCopy) {
+                if (d.matched) {
+                    matchedDot = d;
+                    continue;
+                }
+                if (d.cand) continue;
+                float[] pt = projectToScope(d.lat, d.lon, cx, cy, scopeR);
+                drawPlaneMarker(c, p, pt[0], pt[1], d.track, 7.5f, Color.parseColor("#38BDF8"));
+            }
+            for (RadarDot d : dotsCopy) {
+                if (!d.cand) continue;
+                float[] pt = projectToScope(d.lat, d.lon, cx, cy, scopeR);
+                drawPlaneMarker(c, p, pt[0], pt[1], d.track, 10.5f, Color.parseColor("#F59E0B"));
+            }
+
+            // Swansea home dot at center
+            p.setStyle(Paint.Style.FILL);
+            p.setColor(Color.parseColor("#0EA5E9"));
+            c.drawCircle(cx, cy, 6.5f, p);
+            p.setStyle(Paint.Style.STROKE);
+            p.setStrokeWidth(2.2f);
+            p.setColor(Color.WHITE);
+            c.drawCircle(cx, cy, 6.5f, p);
+
+            // Matched aircraft highlight + bearing line from Swansea
+            float[] mPt = null;
+            if (matchedDot != null) {
+                mPt = projectToScope(matchedDot.lat, matchedDot.lon, cx, cy, scopeR);
+                // Clamp edge marker onto outer ring if matched aircraft is >100nm away
+                float vx = mPt[0] - cx, vy = mPt[1] - cy;
+                float distPx = (float) Math.hypot(vx, vy);
+                if (distPx > scopeR - 14f && distPx > 1f) {
+                    float f = (scopeR - 14f) / distPx;
+                    mPt[0] = cx + vx * f;
+                    mPt[1] = cy + vy * f;
+                }
+                p.setStyle(Paint.Style.STROKE);
+                p.setStrokeWidth(3.2f);
+                p.setColor(Color.parseColor("#10B981"));
+                p.setPathEffect(new DashPathEffect(new float[]{10f, 6f}, 0f));
+                c.drawLine(cx, cy, mPt[0], mPt[1], p);
+                p.setPathEffect(null);
+
+                p.setStyle(Paint.Style.STROKE);
+                p.setStrokeWidth(3.5f);
+                p.setColor(Color.parseColor("#34D399"));
+                c.drawCircle(mPt[0], mPt[1], 19f, p);
+                drawPlaneMarker(c, p, mPt[0], mPt[1], matchedDot.track, 14f, Color.parseColor("#34D399"));
+            }
+            c.restore();
+
+            // Draw crisp floating callsign tag for matched plane (unclipped so it never cuts off)
+            if (matchedDot != null && mPt != null && !matchedDot.callsign.isEmpty()) {
+                String tag = matchedDot.callsign;
+                p.setTypeface(Typeface.create(Typeface.MONOSPACE, Typeface.BOLD));
+                p.setTextSize(20f);
+                float tw = p.measureText(tag) + 18f;
+                float tx = Math.max(24f, Math.min(488f - tw, mPt[0] - tw / 2f));
+                float ty = (mPt[1] > 140f) ? (mPt[1] - 46f) : (mPt[1] + 24f);
+                p.setStyle(Paint.Style.FILL);
+                p.setColor(Color.parseColor("#064E3B"));
+                c.drawRoundRect(new RectF(tx, ty, tx + tw, ty + 28f), 8f, 8f, p);
+                p.setStyle(Paint.Style.STROKE);
+                p.setStrokeWidth(2f);
+                p.setColor(Color.parseColor("#34D399"));
+                c.drawRoundRect(new RectF(tx, ty, tx + tw, ty + 28f), 8f, 8f, p);
+                p.setStyle(Paint.Style.FILL);
+                p.setColor(Color.WHITE);
+                p.setTextAlign(Paint.Align.CENTER);
+                c.drawText(tag, tx + tw / 2f, ty + 21f, p);
+            }
+
+            // --- Bottom Readout Strip ---
+            String big = title != null ? title.trim() : "AIRBAND RADAR";
+            if (big.length() > 22) big = big.substring(0, 21) + "…";
+            p.setStyle(Paint.Style.FILL);
+            p.setTextAlign(Paint.Align.CENTER);
+            p.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+            p.setColor(Color.WHITE);
+            p.setTextSize(big.length() > 16 ? 28f : 33f);
+            c.drawText(big, 256, 446, p);
+
+            String subLine = subtitle != null ? subtitle.trim() : "";
+            if (subLine.length() > 38) subLine = subLine.substring(0, 37) + "…";
+            p.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.NORMAL));
+            p.setColor(Color.parseColor("#CBD5E1"));
+            p.setTextSize(20f);
+            c.drawText(subLine, 256, 480, p);
+
+            cachedArt = bmp;
+            return bmp;
+        }
+
+        // --- Bold Status Card for VPN / Bank Switching ---
         p.setStyle(Paint.Style.FILL);
         p.setColor(pillBg);
-        c.drawRoundRect(new RectF(76, 46, 436, 108), 31, 31, p);
+        c.drawRoundRect(new RectF(76, 56, 436, 118), 31, 31, p);
         p.setColor(accentCol);
         p.setTextAlign(Paint.Align.CENTER);
         p.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
         p.setTextSize(28f);
-        c.drawText(badgeText, 256, 87, p);
+        c.drawText(badgeText, 256, 97, p);
 
-        // Big Title
         String big = title != null ? title.trim() : "AIRBAND RADAR";
-        List<String> lines = new ArrayList<>();
-        if (big.length() <= 16) {
-            lines.add(big);
-        } else {
-            int sp = big.lastIndexOf(' ', 16);
-            if (sp <= 2) sp = big.indexOf(' ', 10);
-            if (sp > 2 && sp < big.length() - 1) {
-                lines.add(big.substring(0, sp).trim());
-                String rest = big.substring(sp + 1).trim();
-                lines.add(rest.length() > 18 ? rest.substring(0, 17) + "…" : rest);
-            } else {
-                lines.add(big.substring(0, 16) + "…");
-            }
-        }
+        if (big.length() > 18) big = big.substring(0, 17) + "…";
         p.setColor(Color.WHITE);
-        p.setTextSize(lines.size() == 1 ? (big.length() > 12 ? 42f : 52f) : 40f);
-        if (lines.size() == 1) {
-            c.drawText(lines.get(0), 256, 236, p);
-        } else {
-            c.drawText(lines.get(0), 256, 212, p);
-            c.drawText(lines.get(1), 256, 266, p);
-        }
+        p.setTextSize(42f);
+        c.drawText(big, 256, 255, p);
 
-        // Subtitle
         String subLine = subtitle != null ? subtitle.trim() : "";
         if (subLine.length() > 34) subLine = subLine.substring(0, 33) + "…";
         p.setColor(Color.parseColor("#CBD5E1"));
         p.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.NORMAL));
         p.setTextSize(23f);
-        c.drawText(subLine, 256, 324, p);
-
-        // Signal bars
-        int[] heights = "rx".equals(mode)
-                ? new int[]{42, 68, 86, 58, 92, 74, 48, 80, 62}
-                : new int[]{22, 34, 28, 44, 30, 38, 24, 32, 20};
-        int barW = 24, gap = 14;
-        int startX = (512 - (heights.length * barW + (heights.length - 1) * gap)) / 2;
-        int baseY = 432;
-        p.setColor(accentCol);
-        for (int i = 0; i < heights.length; i++) {
-            int x = startX + i * (barW + gap);
-            c.drawRoundRect(new RectF(x, baseY - heights[i], x + barW, baseY), 6, 6, p);
-        }
-
-        // Footer
-        String footer = cachedMode + " • " + (bank1OnlyActive ? "BANK 1 ONLY" : "SCANNER") + " • " + (autoStreamWanted ? "AUDIO ON" : "PAUSED");
-        p.setColor(Color.parseColor("#94A3B8"));
-        p.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
-        p.setTextSize(19f);
-        c.drawText(footer, 256, 474, p);
+        c.drawText(subLine, 256, 322, p);
 
         cachedArt = bmp;
         return bmp;
