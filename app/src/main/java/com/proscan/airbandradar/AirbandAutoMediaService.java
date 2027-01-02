@@ -130,6 +130,7 @@ public class AirbandAutoMediaService extends MediaBrowserService {
     private Bitmap cachedArt = null;
 
     private volatile boolean bank1OnlyActive = false;
+    private volatile boolean autoActivatedBank1 = false;
     private volatile String bankStatusText = "Bank 1 Only";
     private volatile int trackedAircraftCount = 0;
 
@@ -197,6 +198,7 @@ public class AirbandAutoMediaService extends MediaBrowserService {
             inst.stopCarTts();
             inst.stopClipPlayback(false);
             inst.stopLiveStream(true);
+            inst.revertToAwayScanAsync(false);
         });
     }
 
@@ -219,6 +221,8 @@ public class AirbandAutoMediaService extends MediaBrowserService {
                 inst.stopCarTts();
                 inst.stopClipPlayback(false);
                 inst.stopLiveStream(true);
+                // Delay-check before reverting so switching to ProScan AA never collides with ProScan's bank profile!
+                inst.revertToAwayScanAsync(true);
             }
         });
     }
@@ -266,6 +270,7 @@ public class AirbandAutoMediaService extends MediaBrowserService {
             stopCarTts();
             stopClipPlayback(false);
             stopLiveStream(true);
+            revertToAwayScanAsync(false);
         }));
 
         initTts();
@@ -306,9 +311,28 @@ public class AirbandAutoMediaService extends MediaBrowserService {
                 networkCallback = null;
             }
         } catch (Exception ignored) {}
+        final boolean needRevertAway = autoActivatedBank1 && !MainActivity.isPhoneLiveAudioActive();
+        final String lastBaseForRevert = cachedBaseUrl;
+        final boolean needDisconnectTs = (usedTailscaleThisSession || "TAILSCALE".equals(cachedMode))
+                && isVpnActive()
+                && !MainActivity.isActivityActiveStatic();
+        autoActivatedBank1 = false;
         stopLiveStream(false);
         stopClipPlayback(false);
-        if ((usedTailscaleThisSession || "TAILSCALE".equals(cachedMode)) && isVpnActive() && !MainActivity.isActivityActiveStatic()) {
+        if (needRevertAway && lastBaseForRevert != null && !lastBaseForRevert.isEmpty()) {
+            final Context appCtx = getApplicationContext();
+            Thread t = new Thread(() -> {
+                try {
+                    postAwayScanIfStillBank1(lastBaseForRevert);
+                } finally {
+                    if (needDisconnectTs) {
+                        sendTailscaleDisconnectBroadcastWithCtx(appCtx);
+                    }
+                }
+            }, "AirbandAutoRevertAway");
+            t.setDaemon(true);
+            t.start();
+        } else if (needDisconnectTs) {
             sendTailscaleDisconnectBroadcast();
         }
         try {
@@ -382,6 +406,7 @@ public class AirbandAutoMediaService extends MediaBrowserService {
                         stopCarTts();
                         stopClipPlayback(false);
                         stopLiveStream(true);
+                        revertToAwayScanAsync(false);
                     }
                 }
             };
@@ -471,11 +496,16 @@ public class AirbandAutoMediaService extends MediaBrowserService {
     }
 
     private boolean sendTailscaleDisconnectBroadcast() {
+        return sendTailscaleDisconnectBroadcastWithCtx(this);
+    }
+
+    private static boolean sendTailscaleDisconnectBroadcastWithCtx(Context ctx) {
+        if (ctx == null) return false;
         try {
             Intent i = new Intent("com.tailscale.ipn.DISCONNECT_VPN");
             i.setComponent(new ComponentName("com.tailscale.ipn", "com.tailscale.ipn.IPNReceiver"));
             i.setPackage("com.tailscale.ipn");
-            sendBroadcast(i);
+            ctx.sendBroadcast(i);
             return true;
         } catch (Exception ignored) {
             return false;
@@ -758,6 +788,9 @@ public class AirbandAutoMediaService extends MediaBrowserService {
             }
 
             final String activeBase = base;
+            if (userInteractedInAutoSession && !autoActivatedBank1) {
+                autoEnableBank1ForCarAsync(activeBase);
+            }
             final String streamUrl = activeBase + "/api/live-audio?t=" + System.currentTimeMillis();
             mainHandler.post(() -> {
                 if (!autoStreamWanted || gen != streamGeneration) return;
@@ -1057,6 +1090,98 @@ public class AirbandAutoMediaService extends MediaBrowserService {
         String d = rt.optString("destCode", "").trim();
         if (!o.isEmpty() && !d.isEmpty()) return o + "→" + d;
         return "";
+    }
+
+    private boolean postBanksPayload(String base, String jsonPayload) {
+        if (base == null || base.isEmpty()) return false;
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(base + "/api/banks").openConnection();
+            conn.setConnectTimeout(3000);
+            conn.setReadTimeout(4000);
+            conn.setRequestMethod("POST");
+            conn.setRequestProperty("Content-Type", "application/json");
+            conn.setDoOutput(true);
+            byte[] body = jsonPayload.getBytes(StandardCharsets.UTF_8);
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(body);
+                os.flush();
+            }
+            return conn.getResponseCode() == 200;
+        } catch (Exception ignored) {
+            return false;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private void autoEnableBank1ForCarAsync(final String base) {
+        if (base == null || base.isEmpty()) return;
+        autoActivatedBank1 = true;
+        Thread t = new Thread(() -> {
+            try {
+                JSONObject st = httpGetJson(base + "/api/state", 2500);
+                if (st != null) {
+                    JSONObject sb = st.optJSONObject("scannerBanks");
+                    if (sb != null) {
+                        if (sb.optBoolean("bank1Only", false)) {
+                            bank1OnlyActive = true;
+                            return;
+                        }
+                        if (sb.optBoolean("busy", false)) {
+                            return;
+                        }
+                    }
+                }
+                if (postBanksPayload(base, "{\"action\":\"bank1\"}")) {
+                    bank1OnlyActive = true;
+                    bankStatusText = "Auto Bank 1 (AA)";
+                    mainHandler.post(() -> notifyChildrenChanged(TAB_RADAR));
+                }
+            } catch (Exception ignored) {}
+        }, "AirbandAutoEnableB1");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private void postAwayScanIfStillBank1(String base) {
+        if (base == null || base.isEmpty()) return;
+        try {
+            JSONObject st = httpGetJson(base + "/api/state", 2500);
+            if (st != null) {
+                JSONObject sb = st.optJSONObject("scannerBanks");
+                if (sb != null) {
+                    // If ProScan (or user) already switched banks away from Bank 1 Only, do NOT overwrite it!
+                    if (sb.optBoolean("busy", false) || !sb.optBoolean("bank1Only", false)) {
+                        return;
+                    }
+                }
+            }
+            // Revert to AWAY / REC profile (banks 6,7,8,9,0)
+            if (postBanksPayload(base, "{\"action\":\"set\",\"banks\":[\"6\",\"7\",\"8\",\"9\",\"0\"]}")) {
+                bank1OnlyActive = false;
+                bankStatusText = "AWAY / REC (67890)";
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void revertToAwayScanAsync(final boolean delayForProScanCheck) {
+        if (!autoActivatedBank1 || MainActivity.isPhoneLiveAudioActive()) return;
+        final String base = cachedBaseUrl;
+        if (base == null || base.isEmpty()) return;
+        autoActivatedBank1 = false;
+        Thread t = new Thread(() -> {
+            try {
+                if (delayForProScanCheck) {
+                    Thread.sleep(4500L);
+                    if (autoStreamWanted || MainActivity.isPhoneLiveAudioActive()) return;
+                }
+                postAwayScanIfStillBank1(base);
+                mainHandler.post(() -> notifyChildrenChanged(TAB_RADAR));
+            } catch (Exception ignored) {}
+        }, "AirbandAutoRevertAway");
+        t.setDaemon(true);
+        t.start();
     }
 
     private void triggerBank1ToggleAsync() {
@@ -1631,6 +1756,7 @@ public class AirbandAutoMediaService extends MediaBrowserService {
                         stopCarTts();
                         stopClipPlayback(false);
                         stopLiveStream(true);
+                        revertToAwayScanAsync(false);
                         return true;
                     }
                     // Ignore unsolicited KEYCODE_MEDIA_PLAY sent automatically by car Bluetooth / AA on connect
@@ -1645,6 +1771,7 @@ public class AirbandAutoMediaService extends MediaBrowserService {
                             stopCarTts();
                             stopClipPlayback(false);
                             stopLiveStream(true);
+                            revertToAwayScanAsync(false);
                         }
                         return true;
                     }
@@ -1668,6 +1795,7 @@ public class AirbandAutoMediaService extends MediaBrowserService {
             stopCarTts();
             stopClipPlayback(false);
             stopLiveStream(true);
+            revertToAwayScanAsync(false);
         }
 
         @Override
@@ -1675,6 +1803,7 @@ public class AirbandAutoMediaService extends MediaBrowserService {
             stopCarTts();
             stopClipPlayback(false);
             stopLiveStream(true);
+            revertToAwayScanAsync(false);
         }
 
         @Override
@@ -1699,8 +1828,12 @@ public class AirbandAutoMediaService extends MediaBrowserService {
             if (mediaId == null) return;
             userInteractedInAutoSession = true;
             if ("act:toggle_audio".equals(mediaId)) {
-                if (autoStreamWanted) stopLiveStream(true);
-                else startLiveStream(false);
+                if (autoStreamWanted) {
+                    stopLiveStream(true);
+                    revertToAwayScanAsync(false);
+                } else {
+                    startLiveStream(false);
+                }
             } else if ("act:toggle_bank1".equals(mediaId)) {
                 triggerBank1ToggleAsync();
             } else if ("act:toggle_tts".equals(mediaId)) {
