@@ -263,7 +263,17 @@ public class MainActivity extends Activity {
             ttsReady = false;
             tts = new TextToSpeech(getApplicationContext(), status -> {
                 if (status == TextToSpeech.SUCCESS && tts != null) {
-                    try { tts.setLanguage(Locale.UK); } catch (Exception ignored) {}
+                    boolean langOk = false;
+                    Locale[] tryLocales = new Locale[]{ Locale.UK, Locale.US, Locale.ENGLISH, Locale.getDefault() };
+                    for (Locale loc : tryLocales) {
+                        try {
+                            int lr = tts.setLanguage(loc);
+                            if (lr != TextToSpeech.LANG_MISSING_DATA && lr != TextToSpeech.LANG_NOT_SUPPORTED) {
+                                langOk = true;
+                                break;
+                            }
+                        } catch (Exception ignored) {}
+                    }
                     try { tts.setSpeechRate(1.05f); } catch (Exception ignored) {}
                     if (Build.VERSION.SDK_INT >= 21) {
                         try {
@@ -289,7 +299,9 @@ public class MainActivity extends Activity {
                             }
                         });
                     } catch (Exception ignored) {}
-                    ttsReady = true;
+                    ttsReady = langOk;
+                } else {
+                    ttsReady = false;
                 }
             });
         } catch (Exception ignored) {}
@@ -1873,6 +1885,11 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public boolean isTvDevice() {
             return isTelevisionDevice();
+        }
+
+        @JavascriptInterface
+        public boolean isTtsReady() {
+            return ttsReady && tts != null;
         }
 
         @JavascriptInterface
