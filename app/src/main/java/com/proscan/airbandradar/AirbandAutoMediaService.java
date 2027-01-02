@@ -111,6 +111,8 @@ public class AirbandAutoMediaService extends MediaBrowserService {
 
     private volatile boolean autoStreamWanted = false;
     private volatile boolean userInteractedInAutoSession = false;
+    private volatile boolean autoStartedThisBrowseSession = false;
+    private volatile long lastManualStopMs = 0L;
     private volatile int streamGeneration = 0;
     private volatile boolean playerPrepared = false;
     private MediaPlayer livePlayer = null;
@@ -654,6 +656,20 @@ public class AirbandAutoMediaService extends MediaBrowserService {
         }
 
         if (TAB_RADAR.equals(parentId)) {
+            // Auto-start Live Audio (+ Bank 1 Only) once when the user opens Airband Radar on Android Auto
+            if (!autoStartedThisBrowseSession
+                    && !autoStreamWanted
+                    && !playingClip
+                    && !MainActivity.isPhoneLiveAudioActive()
+                    && (System.currentTimeMillis() - lastManualStopMs) > 8000L) {
+                autoStartedThisBrowseSession = true;
+                userInteractedInAutoSession = true;
+                mainHandler.post(() -> {
+                    if (!autoStreamWanted && !playingClip && !MainActivity.isPhoneLiveAudioActive()) {
+                        startLiveStream(false);
+                    }
+                });
+            }
             List<MediaBrowser.MediaItem> items = new ArrayList<>();
             boolean ttsOn = prefs.getBoolean("tts_enabled", false);
             boolean vpnOn = isVpnActive();
@@ -875,6 +891,9 @@ public class AirbandAutoMediaService extends MediaBrowserService {
     }
 
     private void stopLiveStream(boolean updateUi) {
+        if (autoStreamWanted) {
+            lastManualStopMs = System.currentTimeMillis();
+        }
         autoStreamWanted = false;
         sAutoStreaming = false;
         playerPrepared = false;
