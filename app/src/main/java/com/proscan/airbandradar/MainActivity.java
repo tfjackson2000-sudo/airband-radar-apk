@@ -1537,22 +1537,60 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void closeAndExitApp() {
-        setBgServiceRunning(false);
-        AudioKeepAliveService.setStopAudioCallback(null);
-        boolean shouldDisconnectTs = (usedTailscaleThisSession || "TAILSCALE".equals(activeMode))
-                && isVpnActive()
-                && !AirbandAutoMediaService.isAutoStreamingStatic();
-        try { executor.shutdownNow(); } catch (Exception ignored) {}
-        try { if (tts != null) { tts.stop(); tts.shutdown(); tts = null; } } catch (Exception ignored) {}
-        if (webView != null) {
-            try {
-                webView.loadUrl("about:blank");
-                webView.stopLoading();
-                webView.destroy();
-                webView = null;
-            } catch (Exception ignored) {}
+    private volatile boolean exitingApp = false;
+
+    private void revertScannerToAwaySync(String baseUrl) {
+        if (baseUrl == null || baseUrl.isEmpty()) return;
+        HttpURLConnection stConn = null;
+        try {
+            stConn = (HttpURLConnection) new URL(baseUrl + "/api/state").openConnection();
+            stConn.setConnectTimeout(1500);
+            stConn.setReadTimeout(1500);
+            stConn.setUseCaches(false);
+            stConn.setRequestMethod("GET");
+            if (stConn.getResponseCode() == 200) {
+                StringBuilder sb = new StringBuilder();
+                try (BufferedReader br = new BufferedReader(new InputStreamReader(stConn.getInputStream(), StandardCharsets.UTF_8))) {
+                    char[] buf = new char[4096];
+                    int n;
+                    while ((n = br.read(buf)) != -1) sb.append(buf, 0, n);
+                }
+                JSONObject st = new JSONObject(sb.toString());
+                JSONObject banks = st.optJSONObject("scannerBanks");
+                if (banks != null && (banks.optBoolean("busy", false) || !banks.optBoolean("bank1Only", false))) {
+                    // Already switched away from Bank 1 Only (e.g. ProScan took over) — do not overwrite!
+                    return;
+                }
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (stConn != null) {
+                try { stConn.disconnect(); } catch (Exception ignored) {}
+            }
         }
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(baseUrl + "/api/banks").openConnection();
+            conn.setConnectTimeout(1800);
+            conn.setReadTimeout(2200);
+            conn.setRequestMethod("POST");
+            conn.setRequestProperty("Content-Type", "application/json");
+            conn.setDoOutput(true);
+            byte[] body = "{\"action\":\"set\",\"banks\":[\"6\",\"7\",\"8\",\"9\",\"0\"]}".getBytes(StandardCharsets.UTF_8);
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(body);
+                os.flush();
+            }
+            conn.getResponseCode();
+        } catch (Exception ignored) {
+        } finally {
+            if (conn != null) {
+                try { conn.disconnect(); } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    private void finishExitFinal(final boolean shouldDisconnectTs) {
         if (shouldDisconnectTs) {
             sendTailscaleDisconnectBroadcast();
             mainHandler.postDelayed(() -> {
@@ -1571,6 +1609,39 @@ public class MainActivity extends Activity {
             finish();
         }
         System.exit(0);
+    }
+
+    private void closeAndExitApp() {
+        if (exitingApp) return;
+        exitingApp = true;
+        setBgServiceRunning(false);
+        AudioKeepAliveService.setStopAudioCallback(null);
+        final String exitBase = activeUrl;
+        final boolean shouldRevertAway = !AirbandAutoMediaService.isAnyAutoAudioActive()
+                && exitBase != null && !exitBase.isEmpty();
+        final boolean shouldDisconnectTs = (usedTailscaleThisSession || "TAILSCALE".equals(activeMode))
+                && isVpnActive()
+                && !AirbandAutoMediaService.isAnyAutoAudioActive();
+        try { executor.shutdownNow(); } catch (Exception ignored) {}
+        try { if (tts != null) { tts.stop(); tts.shutdown(); tts = null; } } catch (Exception ignored) {}
+        if (webView != null) {
+            try {
+                webView.loadUrl("about:blank");
+                webView.stopLoading();
+                webView.destroy();
+                webView = null;
+            } catch (Exception ignored) {}
+        }
+        if (shouldRevertAway) {
+            Thread t = new Thread(() -> {
+                revertScannerToAwaySync(exitBase);
+                mainHandler.post(() -> finishExitFinal(shouldDisconnectTs));
+            }, "AirbandExitRevertAway");
+            t.setDaemon(true);
+            t.start();
+            return;
+        }
+        finishExitFinal(shouldDisconnectTs);
     }
 
     private boolean isTelevisionDevice() {
